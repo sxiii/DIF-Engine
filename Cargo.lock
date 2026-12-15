@@ -94,6 +94,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dif-server"
+version = "0.1.0"
+dependencies = [
+ "dif",
+ "dream",
+ "engine",
+ "gguf",
+ "gpu",
+ "tokenizer",
+]
+
+[[package]]
 name = "dream"
 version = "0.1.0"
 dependencies = [

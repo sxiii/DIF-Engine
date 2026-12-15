@@ -74,6 +74,7 @@ crates/
   gguf/       GGUF reader
   tokenizer/  BPE tokenizer from GGUF
   dif-gpu/    CLI (mirrors the CPU reference CLI)
+  dif-server/ OpenAI-compatible /v1 HTTP server (SSE streaming + backup non-stream mode)
   quant/      weight comparison tools
 kernels/      GLSL compute kernels (+ inc/ shared headers)
 run-gpu.sh    full verification + benchmark suite (stages, parity, generations, benches)
@@ -88,6 +89,44 @@ cargo build --release
 ```
 
 Model path is passed by `run-gpu.sh` (`models/Dream-Coder-v0-Base-7B.i1-Q4_K_M.gguf`, not in this repo — get it from Hugging Face).
+
+### HTTP server (OpenAI-compatible API)
+
+`dif-server` exposes the engine over standard `/v1` API, so anything that speaks the
+OpenAI protocol (Goose, Opencode, curl, …) can point at it:
+
+```sh
+cargo run --release -p dif-server -- --model models/Dream-Coder-v0-Base-7B.i1-Q4_K_M.gguf
+# serving on http://127.0.0.1:8420
+```
+
+Endpoints: `GET /v1/models`, `GET /health`, `POST /v1/chat/completions`,
+`POST /v1/completions`. Streaming is the default and follows the OpenAI `stream`
+field (SSE, `data:` chunks + `[DONE]`); per-request `"stream": false` returns one
+plain JSON response. `--no-stream` disables streaming entirely (backup mode:
+everything is one JSON response). Server-side knobs: `--port`, `--max-len`,
+`--steps`, `--eps`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--fill`, `--host`.
+`--selftest` verifies parsing/template logic without touching the GPU.
+
+Diffusion streaming note: the model commits tokens in bursts (one forward unmasks
+several positions), and only positions can stream in order — so each SSE delta is
+the longest newly-committed *contiguous prefix*. You'll see text arrive in chunks,
+not one token at a time.
+
+Goose / Opencode as a custom provider (OpenAI-compatible):
+
+```yaml
+# example: point a custom OpenAI provider at the engine
+base_url: http://127.0.0.1:8420/v1
+api_key: not-needed
+model: Dream-Coder-v0-Base-7B.i1-Q4_K_M
+```
+
+Quality caveat: this is the **Base** model, not instruction/chat-tuned. It's fine
+for completion-style prompts and simple chat, but agent system prompts ("you are
+an assistant that uses tools…") are beyond what it was trained for — expect
+completion behavior more than agentic behavior. Requests are serialized (one
+generation at a time) since the engine owns the whole GPU.
 
 ### Speed knobs (quality trade-offs, your call)
 

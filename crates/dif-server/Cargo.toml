@@ -1,0 +1,18 @@
+[package]
+name = "dif-server"
+description = "OpenAI-compatible /v1 HTTP server for the Dream diffusion engine (RX 7900 XTX)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+engine = { path = "../engine" }
+gpu = { path = "../gpu" }
+dream = { path = "../dream" }
+gguf = { path = "../gguf" }
+dif = { path = "../dif" }
+tokenizer = { path = "../tokenizer" }
+
+[lints]
+workspace = true
