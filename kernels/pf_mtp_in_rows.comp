@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Image cells of a prefill chunk in the MTP input (TODO V6): where mask[token] != 0 the embedding half that
+// pf_mtp_in.comp wrote (rms-normed token embedding · enorm) is written again from the token's row of the
+// vision tower's output. Same grid, tile order and f16 split as pf_mtp_in.comp; the hidden-state half stays.
+// F32 = 1: the per-token path instead (mtp_in.comp per token, then pack16): cat is f32 [token][4][4096].
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer H16 { float16_t v[]; };
+layout(constant_id = 0) const uint F32 = 0;
+layout(push_constant, scalar) uniform P {
+    U32Buf mask;   // u32 [token]
+    F32Buf rows;   // f32 [token][2048]
+    F32Buf enorm;
+    uint64_t cat;
+    uint64_t cat_lo;
+    float eps;
+} p;
+#include "mtp_input.glsl"
+void main() {
+    uint s = gl_WorkGroupID.x, token = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+    if (p.mask.v[token] == 0u) return;
+    float e[8];
+    float se = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        e[j] = p.rows.v[2048u * token + t + 256u * j];
+        se += e[j] * e[j];
+    }
+    float re = 1.0 / sqrt(wg_sum(se) / 2048.0 + p.eps);
+    bool split = p.cat_lo != 0ul;
+    uint stream = 4u * token + s;
+    H16 cat = H16(p.cat), cat_lo = H16(p.cat_lo);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = t + 256u * j;
+        float y = e[j] * re * p.enorm.v[i];
+        if (F32 != 0u) {
+            F32Buf(p.cat).v[4096u * stream + i] = y;
+            continue;
+        }
+        vec2 v = vec2(y, 0.0);
+        uint at = ((stream / 64u) * 256u + i / 16u) * 1024u + (stream % 64u) * 16u + i % 16u;
+        vec2 hi = split ? split_hi(v) : v;
+        precise vec2 low = (v - hi) * LO_SCALE;
+        cat.v[at] = float16_t(hi.x);
+        if (split) cat_lo.v[at] = float16_t(low.x);
+    }
+}

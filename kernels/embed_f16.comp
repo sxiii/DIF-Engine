@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// x[pos][c] = emb[tok[pos]][c], emb f16 [vocab][h]. Rows beyond n are left untouched (kept zero).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16 { float16_t v[]; };
+layout(push_constant, scalar) uniform P {
+    U32Buf tok;
+    F16Buf emb;
+    F32Buf x;
+    uint n;
+    uint h;
+    uint pad1;
+    uint pad2;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n * p.h) return;
+    uint pos = i / p.h;
+    uint c = i % p.h;
+    p.x.v[i] = float(p.emb.v[p.tok.v[pos] * p.h + c]);
+}

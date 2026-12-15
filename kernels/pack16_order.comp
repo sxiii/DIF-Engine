@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Experiment for TODO F11 (`--test pack_shape`), not used by the engine: pack16.comp for single f16
+// operands with the thread order as a specialization constant. Same tiles as pack16 in every order:
+//   dst[((n / 64) · kg + g) · 64 + n % 64] = 16 × f16 of columns 16g .. 16g + 15 of token n.
+//   ORDER 0  destination order (pack16): a workgroup = 4 column groups × 64 tokens, a wave reads 32 rows
+//   ORDER 1  source order: thread = (token, g) row-major, a workgroup reads 16 KB of one row
+//   ORDER 2  pack16's workgroups, lanes token-major: a wave = 8 tokens × 4 neighbouring groups
+//   ORDER 3  destination order, one thread = 4 neighbouring groups of a token (256 bytes read at once);
+//            a quarter of the threads
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint ORDER = 0;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t x;      // f32, 16-byte aligned, stride a multiple of 4 floats
+    D128 dst;
+    uint stride;     // floats between tokens
+    uint n;
+    uint n_pad;      // multiple of 64
+    uint kg;         // multiple of 4
+} p;
+#include "f16split.glsl"
+void one(uint n, uint g) {
+    vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0), d = vec4(0.0);
+    if (n < p.n) {
+        XV4 x = XV4(p.x + uint64_t(n) * uint64_t(4u * p.stride));
+        a = x.v[4u * g]; b = x.v[4u * g + 1u]; c = x.v[4u * g + 2u]; d = x.v[4u * g + 3u];
+    }
+    uint e = ((n >> 6) * p.kg + g) * 64u + (n & 63u);
+    p.dst.v[2u * e] = uvec4(h2(a.xy), h2(a.zw), h2(b.xy), h2(b.zw));
+    p.dst.v[2u * e + 1u] = uvec4(h2(c.xy), h2(c.zw), h2(d.xy), h2(d.zw));
+}
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (ORDER == 1u) {
+        uint n = idx / p.kg;
+        if (n < p.n_pad) one(n, idx % p.kg);
+    } else if (ORDER == 2u) {
+        uint w = idx >> 8, l = idx & 255u, q = p.kg >> 2;
+        uint n = (w / q) * 64u + (l >> 2);
+        if (n < p.n_pad) one(n, (w % q) * 4u + (l & 3u));
+    } else if (ORDER == 3u) {
+        uint q = p.kg >> 2;
+        uint n = ((idx >> 6) / q) * 64u + (idx & 63u);
+        if (n >= p.n_pad) return;
+        uint g = ((idx >> 6) % q) * 4u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) one(n, g + j);
+    } else {
+        uint n = ((idx >> 6) / p.kg) * 64u + (idx & 63u);
+        if (n < p.n_pad) one(n, (idx >> 6) % p.kg);
+    }
+}

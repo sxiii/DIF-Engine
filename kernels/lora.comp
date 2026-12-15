@@ -1,0 +1,65 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// LoRA post-pass: y[slot] += scale * B_e (A_e^T x[slot]) after the plain mat-vec wrote y = W x.
+// Grid: x walks the 2048 output rows in blocks of 256, y = slot. Slot b reads matrix
+// e = (ids != 0 ? ids[b] : 0) at a + e * a_stride / b + e * b_stride (f16, rank columns),
+// input x + (b / x_div) * x_stride floats, output y + b * y_stride floats. One workgroup of 256.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+// Argument struct (engine::lora::LoraArgs): 96 bytes. Strides are in bytes.
+layout(push_constant, scalar) uniform P {
+    uint64_t a;         // f16 [k, rank] per expert: rank columns of k f16
+    uint64_t b;         // f16 [rank, rows] per expert: rank values consecutive per output row
+    uint64_t x;         // f32 activations
+    uint64_t y;         // f32 outputs, updated in place
+    uint64_t ids;       // u32[slots] expert ids, 0 = the single dense matrix
+    uint64_t a_stride;  // bytes between experts
+    uint64_t b_stride;
+    uint32_t x_stride;  // floats between inputs (slots sharing one input step by x_div)
+    uint32_t y_stride;  // floats between slot outputs
+    uint32_t x_div;     // slots per input step, 0 = 1
+    uint32_t k;
+    uint32_t rows;
+    uint32_t rank;
+    uint32_t slots;
+    float scale;        // alpha / rank
+    uint32_t pad;
+} p;
+
+shared float red[64];
+shared float z[8];
+
+void main() {
+    uint b = gl_WorkGroupID.y;
+    uint64_t e = p.ids != 0ul ? uint64_t(U32Buf(p.ids).v[b]) : 0ul;
+    F16Buf A = F16Buf(p.a + e * p.a_stride);
+    F16Buf B = F16Buf(p.b + e * p.b_stride);
+    uint64_t xb = p.x + uint64_t(b / max(p.x_div, 1u)) * uint64_t(p.x_stride) * 4u;
+    F32Buf X = F32Buf(xb);
+    F32Buf Y = F32Buf(p.y + uint64_t(b) * uint64_t(p.y_stride) * 4u);
+    uint t = gl_LocalInvocationIndex;
+    float acc[8];
+    for (uint r = 0u; r < p.rank; r++) acc[r] = 0.0;
+    for (uint i = t; i < p.k; i += 256u) {
+        float xv = X.v[i];
+        for (uint r = 0u; r < p.rank; r++) acc[r] += xv * float(A.v[i + r * p.k]);
+    }
+    for (uint r = 0u; r < p.rank; r++) {
+        float v = subgroupAdd(acc[r]);
+        if (subgroupElect()) red[r * 8u + gl_SubgroupID] = v;
+    }
+    barrier();
+    for (uint r = 0u; r < p.rank; r++) {
+        float tot = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) tot += red[r * 8u + i];
+        if (t == 0u) z[r] = tot;
+    }
+    barrier();
+    uint j = gl_WorkGroupID.x * 256u + t;
+    if (j < p.rows) {
+        float s = 0.0;
+        for (uint r = 0u; r < p.rank; r++) s += z[r] * float(B.v[j * p.rank + r]);
+        Y.v[j] += p.scale * s;
+    }
+}

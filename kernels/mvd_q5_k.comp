@@ -1,0 +1,100 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y = W x for Q5_K weights with K = 2048 and NCOL input columns, activations in registers (TODO K2,
+// 2026-12-07): the GDN projection `attn_qkv_gate` (12288 rows, 17.3 MB per layer). Arguments of
+// inc/matvec.glsl (one matrix, no slots: column c reads x + c · x_col floats, writes y + c · y_col).
+// The skeleton's lane walks along K and loads 256 B of activations per column for every 80 B of weights
+// it decodes, and adds up the activations of the min term again for every row. Here, as in
+// mvr_iq4_xs.comp, a lane owns one sub-block (32 columns of K) of a row, keeps its 32 activations of every
+// column and their sum (TODO A6) in registers and walks down the rows:
+//   Q5_K super-block {f16 d, dmin; u8 scales[12]; u8 qh[32]; u8 qs[128]} = 176 B per 256 weights;
+//   sub-block j (32 weights, element l): quant = low (j even) or high (j odd) nibble of qs[32 (j / 2) + l]
+//   plus 16 · bit j of qh[l]; scale / min from the 12 bytes (get_scale_min_k4);
+//   weight = d · sc · q − dmin · m. Five 16-byte loads per sub-block and row, none for activations.
+//   workgroup g: rows [g · RPG, (g + 1) · RPG); lane t: sub-block t % 64 of the row (64 lanes = 2 waves
+//   per row), row stream t / 64 (4 streams: rows g · RPG + stream + 4 i).
+// A wave reduces its 32 sub-block dots per row with xor shuffles into shared memory; at the end one lane
+// per row adds the two halves. Each sub-block is loaded and decoded once and dotted with every column.
+// `precise` on the sums: every column must run the arithmetic of the 1-column kernel whatever NCOL is
+// (the window is bit-identical to plain steps; see mvr_q4_k.comp for what contraction did there).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+#include "kquant.glsl"
+#define ITER_MAX 32u
+layout(constant_id = 0) const uint NCOL = 1u;
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t w;        // address of row 0
+    uint64_t x;        // f32[K], 16-byte aligned
+    uint64_t y;        // f32[rows]
+    uint row_bytes;
+    uint units;        // unused
+    uint rows;
+    uint x_div;        // unused
+    uint64_t ids;      // unused
+    uint64_t w_stride; // unused
+    uint x_stride;     // unused
+    uint y_stride;     // unused
+    uint x_col;        // floats between column inputs
+    uint y_col;        // floats between column outputs
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+shared float pw[NCOL * ITER_MAX * 8];
+void main() {
+    uint t = gl_LocalInvocationIndex, sbk = t & 63u, stream = t >> 6, wave = t >> 5;
+    vec4 xr[NCOL][8];
+    float xs[NCOL];
+    [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+        precise float s = 0.0;
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            xr[c][g] = XV4(p.x + uint64_t(4u * c * p.x_col)).v[8u * sbk + g];
+            s += dot(vec4(1.0), xr[c][g]);
+        }
+        xs[c] = s;
+    }
+    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
+    uint iters = (rpg + 3u) / 4u;                     // uniform
+    uint sb = sbk >> 3, j = sbk & 7u, P = j >> 1, sh = 4u * (j & 1u);
+    uint64_t wa = p.w + uint64_t(176u * sb);
+    for (uint i = 0u; i < iters; i++) {
+        uint row = r0 + stream + 4u * i;
+        precise float a[NCOL];
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) a[c] = 0.0;
+        if (row < rend) {                             // uniform per wave
+            W128 w = W128(wa + uint64_t(row) * uint64_t(p.row_bytes));
+            uvec4 h = w.v[0], h0 = w.v[1], h1 = w.v[2], q0 = w.v[3u + 2u * P], q1 = w.v[4u + 2u * P];
+            vec2 dm = unpackHalf2x16(h.x);
+            uvec2 sm = scale_min_k4(j, uint[3](h.y, h.z, h.w));
+            uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
+            uint hd[8] = uint[8](h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w);
+            precise float s[NCOL];
+            [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] = 0.0;
+            [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                // four 5-bit quants, one per byte
+                uint q = ((qd[g] >> sh) & 0x0F0F0F0Fu) | (((hd[g] >> j) & 0x01010101u) << 4);
+                vec4 wv = vec4(q & 255u, (q >> 8) & 255u, (q >> 16) & 255u, q >> 24);
+                [[unroll]] for (uint c = 0u; c < NCOL; c++) s[c] += dot(wv, xr[c][g]);
+            }
+            [[unroll]] for (uint c = 0u; c < NCOL; c++)
+                a[c] = dm.x * float(sm.x) * s[c] - dm.y * float(sm.y) * xs[c];
+        }
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+            float v = a[c];
+            for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+            if ((t & 31u) == 0u) pw[(c * ITER_MAX + i) * 8u + wave] = v;
+        }
+    }
+    barrier();
+    // One lane per row joins its two wave sums.
+    uint row = r0 + t;
+    if (row < rend) {
+        uint off = (t / 4u) * 8u + 2u * (t & 3u);
+        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
+            uint o = c * ITER_MAX * 8u + off;
+            F32Buf(p.y).v[c * p.y_col + row] = pw[o] + pw[o + 1u];
+        }
+    }
+}

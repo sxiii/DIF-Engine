@@ -1,0 +1,16 @@
+[package]
+name = "gpu"
+description = "Vulkan compute layer for RDNA3 (RX 7900 XTX): device, heaps/arenas, staging, BDA kernels, recorder"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+blocking-wait = []
+
+[dependencies]
+ash = "0.38"
+
+[lints]
+workspace = true

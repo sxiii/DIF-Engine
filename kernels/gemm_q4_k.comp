@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Dense GEMM with raw Q4_K weights: C[n_pad][m] = A_q4k[m][k] · pack(x), f32 accum.
+// The Q4_K GGUF bytes go to VRAM as-is (~4x less bandwidth than f16 tiles); each workgroup
+// decodes its 16-row × 256-column block into shared f16 ([k-step][row][16]) and the waves
+// multiply from there with cooperative matrices — same B/C paths and wave mapping as gemm_f16
+// (WM = TM = 1, no k-segments). TN = spec constant 0.
+// WAHEAD (MAD's trick): the raw weight words of the NEXT block are fetched into registers
+// during the current block's products, so the 128 B load is off the critical path.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "common.glsl"
+#include "wbuf.glsl"
+#define W16_RAW 12
+float wq[16];
+#include "w16_q4_k.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint TN = 1;
+layout(push_constant, scalar) uniform P {
+    uint64_t a;        // raw Q4_K rows, row_bytes each
+    uint64_t b;        // f16 activation tiles (pack16 layout)
+    uint64_t c;        // f32 output
+    uint M;
+    uint N;
+    uint K;            // multiple of 256
+    uint c_stride;
+    uint row_bytes;    // K / 256 * 144
+    uint pad1;
+    uint pad2;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16 { float16_t v[]; };
+// shared tile: 16 k-steps × 16 rows × 16 f16 = 8 KiB
+shared float16_t lds[16u * 16u * 16u];
+void main() {
+    uint L = gl_LocalInvocationIndex;
+    uint wave = L / 32u;
+    uint gm = gl_WorkGroupID.y, gn = gl_WorkGroupID.x;
+    uint m0 = gm * 16u, n0 = (gn * 8u + wave) * 16u * TN;
+    // waves past the last token tile stay idle but must still reach the barriers
+    bool live = m0 < p.M && n0 < p.N;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[TN];
+    [[unroll]] for (uint j = 0u; j < TN; j++)
+        acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    A16 B = A16(p.b);
+    uint kg = p.K / 16u;
+    uint bo = (n0 / 64u) * kg * 1024u + ((n0 % 64u) / 16u) * 256u;
+    // this thread decodes row L/16, k-group L%16 (16 groups = 256 columns = one block)
+    uint64_t ra = p.a + uint64_t(m0 + L / 16u) * uint64_t(p.row_bytes);
+    uint r = L / 16u, sg = L % 16u;
+    uint raw[W16_RAW];
+    w16_fetch(ra, sg, raw);
+    for (uint kb = 0u; kb < kg; kb += 16u) {
+        w16_from(raw, kb + sg);
+        [[unroll]] for (uint i = 0u; i < 16u; i++)
+            lds[(sg * 16u + r) * 16u + i] = float16_t(wq[i]);
+        barrier();
+        if (kb + 16u < kg)
+            w16_fetch(ra, kb + 16u + sg, raw);
+        if (live) {
+            [[unroll]] for (uint ks = 0u; ks < 16u; ks++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am;
+                coopMatLoad(am, lds, (ks * 16u) * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < TN; j++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm;
+                    coopMatLoad(bm, B.v, bo + (kb + ks) * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[j] = coopMatMulAdd(am, bm, acc[j]);
+                }
+            }
+        }
+        barrier();
+    }
+    if (live) {
+        F32Buf C = F32Buf(p.c);
+        [[unroll]] for (uint j = 0u; j < TN; j++)
+            coopMatStore(acc[j], C.v, (n0 + 16u * j) * p.c_stride + m0, p.c_stride,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+    }
+}

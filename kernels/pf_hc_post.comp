@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill mixer, part 3: mixed[t][i] = (1/4) Σ_s res[t][s][i] · scale[t][s] · gamma[s][i] · sigmoid(g[t][s][i]),
+// written as f32 [T][2048] and as f16 tiles (K = 2048). Grid (8, T), thread = one i.
+#include "common.glsl"
+#include "pf.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf res;      // f32[T][8192] (after the combine: part 1's res_out)
+    F32Buf scale;    // f32[T][4]
+    F32Buf gamma;    // f32[8192]
+    F32Buf g;        // f32[T][8192] from the up GEMM
+    F32Buf mixed;    // out f32[T][2048]
+    uint64_t mixed16; // out f16 tiles, K = 2048
+    uint64_t mixed_lo; // their lo parts, or 0
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    float a[4];
+    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+        uint k = 2048u * s + i;
+        float xn = p.res.v[8192u * t + k] * p.scale.v[4u * t + s] * p.gamma.v[k];
+        a[s] = xn * (1.0 / (1.0 + exp(-p.g.v[8192u * t + k])));
+    }
+    float m = (((a[0] + a[1]) + a[2]) + a[3]) / 4.0;
+    p.mixed.v[2048u * t + i] = m;
+    put16(p.mixed16, p.mixed_lo, tile16(t, i, 128u), m);
+}

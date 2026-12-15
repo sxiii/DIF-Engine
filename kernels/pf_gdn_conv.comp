@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill GDN conv (TODO 7.4): causal conv (kernel 4) + SiLU + L2 norm of q and k for every token of a chunk,
+// same formula as gdn_conv.comp. Grid (64, T): one 128-channel head per workgroup, thread = channel c.
+// Token t reads the raw projections of tokens t-3 .. t; those before the chunk come from the layer's conv
+// window (3 × 8192, oldest first), which the caller advances afterwards (copies of the last three tokens).
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf qkv;   // f32[T][stride]: projection outputs, the first 8192 of each token are used
+    F32Buf w;     // f32[4 × 8192], w[k + 4 c]
+    F32Buf win;   // f32[3 × 8192]
+    F32Buf outv;  // out f32[T][8192]: q (normed) | k (normed) | v
+    float eps;
+    uint stride;
+} p;
+shared float part[4];
+float raw(int u, uint c) { return u >= 0 ? p.qkv.v[p.stride * uint(u) + c] : p.win.v[uint(3 + u) * 8192u + c]; }
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    int t = int(gl_WorkGroupID.y);
+    float y = 0.0;
+    y += p.w.v[4u * c] * raw(t - 3, c);
+    y += p.w.v[4u * c + 1u] * raw(t - 2, c);
+    y += p.w.v[4u * c + 2u] * raw(t - 1, c);
+    y += p.w.v[4u * c + 3u] * raw(t, c);
+    float u = y / (1.0 + exp(-y));
+    if (gl_WorkGroupID.x < 32u) { // uniform per workgroup
+        float ss = subgroupAdd(u * u);
+        if (subgroupElect()) part[gl_SubgroupID] = ss;
+        barrier();
+        float tot = part[0] + part[1] + part[2] + part[3];
+        u *= 1.0 / sqrt(tot / 128.0 + p.eps / 128.0) / sqrt(128.0);
+    }
+    p.outv.v[8192u * uint(t) + c] = u;
+}

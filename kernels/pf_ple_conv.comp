@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill PLE injection, part 2: dilated causal conv (taps 9, 6, 3, 0 steps back) over [history | chunk] and
+// the residual add, same formula as ple_mix.comp. Grid (32, T), thread = channel c.
+//   res[t][c] += vs[t][c] + silu(Σ_i w[4c + i] · xs[t + 3i][c])
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf xs;   // f32[9 + T][8192]: 9 history rows (oldest first), then the chunk's conv inputs
+    F32Buf vs;   // f32[T][8192]
+    F16Buf cw;   // f16[4 × 8192], w[k + 4c]
+    F32Buf res;  // f32[T][8192] in/out
+} p;
+void main() {
+    uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    float y = float(p.cw.v[4u * c]) * p.xs.v[8192u * t + c] + float(p.cw.v[4u * c + 1u]) * p.xs.v[8192u * (t + 3u) + c]
+            + float(p.cw.v[4u * c + 2u]) * p.xs.v[8192u * (t + 6u) + c] + float(p.cw.v[4u * c + 3u]) * p.xs.v[8192u * (t + 9u) + c];
+    float conv = y / (1.0 + exp(-y));
+    p.res.v[8192u * t + c] += p.vs.v[8192u * t + c] + conv;
+}

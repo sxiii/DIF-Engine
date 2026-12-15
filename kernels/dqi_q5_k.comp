@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Q5_K rows in parts for the two-product dense GEMM (gemm_f16i.comp, TODO X1):
+//   weight = d · (sc · q) − dmin · m,   sc · q ≤ 1,953 and m ≤ 63: integers an f16 holds exactly.
+// dst = f16 tiles of the integers sc · q in the layout of inc/dq.glsl (R rows per tile). par, for
+// super-block b (256 columns) and row r:  f32 d[b][rows_pad], then f32 dmin[b][rows_pad], then
+// f16 m[b][rows_pad][16] with 32 · m of the 8 sub-blocks in 0 .. 7 and m / 128 in 8 .. 15 (the operand of
+// the min term against the sub-block means of pf_subsum.comp). Rows in [rows, rows_pad) are zero.
+// Thread = one (row, group of 16 columns).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "wbuf.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t w;      // row 0 of the matrix
+    D128 dst;        // f16 integer tiles
+    uint64_t par;    // d, dmin, m as above
+    uint row_bytes;
+    uint rows;
+    uint rows_pad;   // multiple of R
+    uint kg;         // K / 16, a multiple of 16
+    uint R;          // rows per tile
+    uint pad;
+} p;
+float wq[16];   // w16i: the group's integers,
+vec2 wdm;       // (d, dmin) of its super-block
+uint wmin;      // and m of its sub-block
+void w16i(uint64_t ra, uint g);
+#include "w16i_q5_k.glsl"
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint row = idx / p.kg, g = idx % p.kg;
+    if (row >= p.rows_pad) return;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) wq[i] = 0.0;
+    wdm = vec2(0.0);
+    wmin = 0u;
+    if (row < p.rows) w16i(p.w + uint64_t(row) * uint64_t(p.row_bytes), g);
+    uint e = ((row / p.R) * p.kg + g) * p.R + row % p.R;
+    uint hb[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) hb[i] = packFloat2x16(f16vec2(vec2(wq[2u * i], wq[2u * i + 1u])));
+    p.dst.v[2u * e] = uvec4(hb[0], hb[1], hb[2], hb[3]);
+    p.dst.v[2u * e + 1u] = uvec4(hb[4], hb[5], hb[6], hb[7]);
+    uint nb = p.kg / 16u, b = g >> 4, sg = g & 15u, br = b * p.rows_pad + row;
+    if (sg == 0u) {
+        F32Buf d = F32Buf(p.par);
+        d.v[br] = wdm.x;
+        d.v[nb * p.rows_pad + br] = wdm.y;
+    }
+    if ((sg & 1u) == 0u) {
+        F16Buf m = F16Buf(p.par + uint64_t(8u * nb * p.rows_pad));
+        m.v[br * 16u + (sg >> 1)] = float16_t(float(32u * wmin));
+        m.v[br * 16u + 8u + (sg >> 1)] = float16_t(float(wmin) * (1.0 / 128.0));
+    }
+}

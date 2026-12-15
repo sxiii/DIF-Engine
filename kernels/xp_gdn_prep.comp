@@ -1,0 +1,174 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// D3 experiment. See chunked_prep in reference/tests/gdn_chunked.rs for the arithmetic.
+// One wave per (value head, 16 tokens) prepares the two triangular matrices T, P.
+// One wave per (value head, 16 output channels) then carries eight f32 state
+// accumulators across the entire prompt chunk. Each dispatch uses only wave32.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint STAGE = 0;
+layout(push_constant, scalar) uniform Args {
+    F32Buf s;
+    F32Buf qkv;
+    F32Buf ba;
+    F32Buf dt_bias;
+    F32Buf a;
+    F32Buf o;
+    uint64_t scr;
+    uint n;
+    uint ba_stride;
+    uint n_all;
+    uint pad;
+} p;
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define HALF_ACC coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ROW gl_CooperativeMatrixLayoutRowMajor
+#define COL gl_CooperativeMatrixLayoutColumnMajor
+
+// Scratch per chunk: 16 shared K,Q pairs of 4096 halves, then 32 value
+// heads of (T,P) in 512 halves and (beta, decay, tail ratio) in 48 floats.
+const uint STRIDE = 131072u + 32u * 1216u;
+shared float16_t tile[STAGE == 0 ? 4096 : 2048];
+shared float kk[STAGE == 0 ? 256 : 1], qk[STAGE == 0 ? 256 : 1];
+shared float lg[16], beta[16];
+
+void prepare(uint j, uint c) {
+    uint lane = gl_LocalInvocationIndex, h = j % 16u;
+    uint64_t base = p.scr + c * STRIDE;
+    F16Buf kq = F16Buf(base + h * 8192u);
+    F16Buf tp = F16Buf(base + 131072u + j * 1216u);
+    F32Buf gates = F32Buf(uint64_t(tp) + 1024u);
+    // Each tile is [token][feature]. Two value heads share K,Q in scratch.
+    for (uint e = lane; e < 2048u; e += 32u) {
+        uint t = c * 16u + (e / 16u) % 16u;
+        uint src = t * 8192u + h * 128u + e / 256u * 16u + e % 16u;
+        tile[e] = float16_t(t < p.n ? p.qkv.v[src + 2048u] : 0.0);
+        tile[e + 2048u] = float16_t(t < p.n ? p.qkv.v[src] : 0.0);
+        if (j < 16u) {
+            kq.v[e] = tile[e];
+            kq.v[e + 2048u] = tile[e + 2048u];
+        }
+    }
+    if (lane < 16u) {
+        uint t = c * 16u + lane;
+        float x = p.ba.v[t * p.ba_stride + 32u + j] + p.dt_bias.v[j];
+        lg[lane] = t < p.n ? (x > 20.0 ? x : log(1.0 + exp(x))) * p.a.v[j] : 0.0;
+        beta[lane] = t < p.n ? 1.0 / (1.0 + exp(-p.ba.v[t * p.ba_stride + j])) : 0.0;
+    }
+    barrier();
+    ACC a = ACC(0.0), b = ACC(0.0);
+    for (uint i = 0u; i < 2048u; i += 256u) {
+        MA k, q;
+        MB kt;
+        coopMatLoad(k, tile, i, 16u, ROW);
+        coopMatLoad(q, tile, i + 2048u, 16u, ROW);
+        coopMatLoad(kt, tile, i, 16u, COL);
+        a = coopMatMulAdd(k, kt, a);
+        b = coopMatMulAdd(q, kt, b);
+    }
+    coopMatStore(a, kk, 0u, 16u, ROW);
+    coopMatStore(b, qk, 0u, 16u, ROW);
+    float sum = 0.0;
+    for (uint i = 0u; i < 16u; i++) sum += i <= lane ? lg[i] : 0.0;
+    barrier();
+    if (lane < 16u) lg[lane] = sum;
+    barrier();
+    // Differences stay finite even when the cumulative decay underflows.
+    if (lane < 16u) {
+        gates.v[lane] = beta[lane];
+        gates.v[16u + lane] = exp(sum);
+        gates.v[32u + lane] = exp(lg[15] - sum);
+    }
+    for (uint e = lane; e < 256u; e += 32u) {
+        uint t = e / 16u, i = e % 16u;
+        float ratio = i <= t ? exp(lg[t] - lg[i]) : 0.0;
+        kk[e] = i < t ? beta[t] * ratio * kk[e] : 0.0;
+        tp.v[256u + e] = float16_t(ratio * qk[e]);
+    }
+    barrier();
+    // Forward solve (I + A) T = I. Round only the final stores.
+    if (lane < 16u) {
+        float col[16];
+        [[unroll]] for (uint t = 0u; t < 16u; t++) {
+            float x = t == lane ? 1.0 : 0.0;
+            [[unroll]] for (uint i = 0u; i < t; i++)
+                x = fma(-kk[t * 16u + i], col[i], x);
+            col[t] = x;
+            tp.v[t * 16u + lane] = float16_t(x);
+        }
+    }
+}
+
+void scan(uint j, uint r) {
+    uint row = j * 128u + r * 16u;
+    ACC state[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++)
+        coopMatLoad(state[i], p.s.v, row * 128u + i * 16u, 128u, COL);
+    for (uint c = 0u; c < p.n_all / 16u; c++) {
+        uint64_t base = p.scr + c * STRIDE;
+        F16Buf kq = F16Buf(base + (j % 16u) * 8192u);
+        F16Buf tp = F16Buf(base + 131072u + j * 1216u);
+        F32Buf gates = F32Buf(uint64_t(tp) + 1024u);
+        // Use shared tiles for changes of matrix use. The f32 state lives
+        // in accumulators throughout, only its operand copy is rounded.
+        [[unroll]] for (uint i = 0u; i < 8u; i++)
+            coopMatStore(HALF_ACC(state[i]), tile, i * 256u, 16u, COL);
+        barrier();
+        ACC x = ACC(0.0), z = ACC(0.0);
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            MA k, q;
+            MB s;
+            coopMatLoad(k, kq.v, i * 256u, 16u, ROW);
+            coopMatLoad(q, kq.v, 2048u + i * 256u, 16u, ROW);
+            coopMatLoad(s, tile, i * 256u, 16u, COL);
+            x = coopMatMulAdd(k, s, x);
+            z = coopMatMulAdd(q, s, z);
+        }
+        ACC v, b, decay, tail;
+        coopMatLoad(v, p.qkv.v, c * 16u * 8192u + 4096u + row, 8192u, ROW);
+        // A zero column stride repeats the same per-token factors in every column.
+        coopMatLoad(b, gates.v, 0u, 0u, COL);
+        coopMatLoad(decay, gates.v, 16u, 0u, COL);
+        coopMatLoad(tail, gates.v, 32u, 0u, COL);
+        for (int l = 0; l < x.length(); l++) {
+            x[l] = b[l] * (v[l] - decay[l] * x[l]);
+            z[l] *= decay[l];
+        }
+        barrier();
+        coopMatStore(HALF_ACC(x), tile, 0u, 16u, COL);
+        barrier();
+        MA t, proj;
+        MB y, d, wd;
+        coopMatLoad(t, tp.v, 0u, 16u, ROW);
+        coopMatLoad(proj, tp.v, 256u, 16u, ROW);
+        coopMatLoad(y, tile, 0u, 16u, COL);
+        ACC delta = coopMatMulAdd(t, y, ACC(0.0));
+        coopMatStore(HALF_ACC(delta), tile, 256u, 16u, COL);
+        for (int l = 0; l < delta.length(); l++) delta[l] *= tail[l];
+        coopMatStore(HALF_ACC(delta), tile, 512u, 16u, COL);
+        barrier();
+        coopMatLoad(d, tile, 256u, 16u, COL);
+        coopMatLoad(wd, tile, 512u, 16u, COL);
+        ACC outp = coopMatMulAdd(proj, d, z) * 0.08838834764831845;
+        coopMatStore(outp, p.o.v, c * 16u * 4096u + row, 4096u, ROW);
+        float end_decay = gates.v[31];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            MA kt;
+            coopMatLoad(kt, kq.v, i * 256u, 16u, COL);
+            state[i] = coopMatMulAdd(kt, wd, state[i] * end_decay);
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; i++)
+        coopMatStore(state[i], p.s.v, row * 128u + i * 16u, 128u, COL);
+}
+
+void main() {
+    if (STAGE == 0u) prepare(gl_WorkGroupID.x, gl_WorkGroupID.y);
+    else scan(gl_WorkGroupID.y, gl_WorkGroupID.x);
+}

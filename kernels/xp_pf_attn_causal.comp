@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Dense Q8 prefill on the WMMA path. Pack two queries into one tile
+// for every 128-cell partial that both can see in full. Process the
+// boundary partial separately for each query. The extra x group writes
+// B's boundary into the same output layout as independent attention.
+// The two-query idea comes from Strata-7900XTX (MIT, research/04 §B14).
+// As in pf_attn_independent, use f16 queries, dequantized cells and
+// scaled softmax weights with f32 accumulators.
+#define CAUSAL_PAIRS
+#include "pf_attn_tiles.glsl"

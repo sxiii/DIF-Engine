@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Image cells of a prefill chunk (TODO V6): where mask[col] != 0 the token embedding that embed.comp wrote
+// is replaced by the column's row of the vision tower's output, copied to the 4 streams as it is.
+// Grid as embed.comp: 8 workgroups of 256 threads per column.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf mask;   // u32 [col]
+    F32Buf rows;   // f32 [col][2048]
+    F32Buf res;    // out f32 [col][4 × 2048]
+} p;
+void main() {
+    uint col = gl_WorkGroupID.y;
+    if (p.mask.v[col] == 0u) return;
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
+    float y = p.rows.v[2048u * col + i];
+    [[unroll]] for (uint s = 0u; s < 4u; s++) p.res.v[8192u * col + s * 2048u + i] = y;
+}

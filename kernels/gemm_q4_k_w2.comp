@@ -1,0 +1,81 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// gemm_q4_k variant for short sequences (np <= 64): workgroup = 32 rows × 64 tokens,
+// wave w owns rows [w/4·16, +16) × tokens [w%4·16, +16) — all 8 waves stay live, while
+// the TN=1 mapping of gemm_q4_k leaves half the waves spinning at barriers on idle
+// token tiles (they hold wave slots and halve effective occupancy). WAHEAD as in gemm_q4_k.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "common.glsl"
+#include "wbuf.glsl"
+#define W16_RAW 12
+float wq[16];
+#include "w16_q4_k.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t a;        // raw Q4_K rows, row_bytes each
+    uint64_t b;        // f16 activation tiles (pack16 layout)
+    uint64_t c;        // f32 output
+    uint M;
+    uint N;
+    uint K;            // multiple of 256
+    uint c_stride;
+    uint row_bytes;    // K / 256 * 144
+    uint pad1;
+    uint pad2;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16 { float16_t v[]; };
+// shared tile: 16 k-steps × 32 rows × 16 f16 = 16 KiB
+shared float16_t lds[16u * 32u * 16u];
+void main() {
+    uint L = gl_LocalInvocationIndex;
+    uint wave = L / 32u;
+    uint gm = gl_WorkGroupID.y, gn = gl_WorkGroupID.x;
+    uint mb = gm * 32u;                    // workgroup row base (all 32 rows)
+    uint m0 = mb + (wave / 4u) * 16u;      // this wave's 16-row half
+    uint n0 = (gn * 4u + wave % 4u) * 16u;
+    bool live = m0 < p.M && n0 < p.N;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+    acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    A16 B = A16(p.b);
+    uint kg = p.K / 16u;
+    uint bo = (n0 / 64u) * kg * 1024u + ((n0 % 64u) / 16u) * 256u;
+    // Threads across ALL 8 waves together decode the workgroup's 32 rows × 16 groups
+    // (512 tasks): thread L handles group L%16 of rows L/16 and L/16 + 16. Must use the
+    // workgroup row base `mb`, not the wave's own `m0` — otherwise each wave reads 32 rows
+    // shifted by its half (races on lds + OOB past the last row block).
+    uint r = L / 16u, sg = L % 16u;
+    uint64_t ra0 = p.a + uint64_t(mb + r) * uint64_t(p.row_bytes);
+    uint64_t ra1 = ra0 + uint64_t(p.row_bytes);
+    uint raw0[W16_RAW], raw1[W16_RAW];
+    w16_fetch(ra0, sg, raw0);
+    w16_fetch(ra1, sg, raw1);
+    for (uint kb = 0u; kb < kg; kb += 16u) {
+        w16_from(raw0, kb + sg);
+        [[unroll]] for (uint i = 0u; i < 16u; i++)
+            lds[(sg * 32u + r) * 16u + i] = float16_t(wq[i]);
+        w16_from(raw1, kb + sg);
+        [[unroll]] for (uint i = 0u; i < 16u; i++)
+            lds[(sg * 32u + 16u + r) * 16u + i] = float16_t(wq[i]);
+        barrier();
+        if (kb + 16u < kg) {
+            w16_fetch(ra0, kb + 16u + sg, raw0);
+            w16_fetch(ra1, kb + 16u + sg, raw1);
+        }
+        if (live) {
+            [[unroll]] for (uint ks = 0u; ks < 16u; ks++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am;
+                coopMatLoad(am, lds, (ks * 32u + (wave / 4u) * 16u) * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm;
+                coopMatLoad(bm, B.v, bo + (kb + ks) * 1024u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                acc = coopMatMulAdd(am, bm, acc);
+            }
+        }
+        barrier();
+    }
+    if (live) {
+        F32Buf C = F32Buf(p.c);
+        coopMatStore(acc, C.v, n0 * p.c_stride + m0, p.c_stride, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+}

@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vision tower (TODO V5): the image's patches as activations of the patch-embedding GEMM.
+// Pixels f32 [y][x][3] (normalised) -> f16 tiles as pack16 writes them, K = 768 = 3 · 16 · 16 in the kernel's
+// order [channel][ky][kx], so column group g is one row of 16 pixels of one channel: ch = g / 16, ky = g % 16.
+// Patches in merge order (reference::vit::patch_yx): t -> group b = t / 4, r = t % 4.
+// Thread = one (patch, g), in destination order. Patches in [n, n_pad) are zero.
+// A frame pair of a video (TODO AV5, `research/01` §13.4): kg = 96, K = 1536 — the column groups 0..47
+// are the first frame's (`px`), 48..95 the second frame's (`px1`), for the matrix [W0 | W1] of the two
+// temporal slices. An image is kg = 48 on the summed slices, as before.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf px;
+    D128 dst;
+    uint n;
+    uint n_pad;   // multiple of 64
+    uint pw;      // patches per row
+    uint w;       // pixels per row
+    F32Buf px1;   // second frame (kg = 96)
+    uint kg;      // 48 or 96
+    uint pad;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint KG = p.kg;
+    uint g = (idx >> 6) % KG, n = ((idx >> 6) / KG) * 64u + (idx & 63u);
+    if (n >= p.n_pad) return;
+    float v[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) v[i] = 0.0;
+    if (n < p.n) {
+        uint b = n >> 2, r = n & 3u, half_w = p.pw >> 1;
+        uint py = 2u * (b / half_w) + (r >> 1), pxx = 2u * (b % half_w) + (r & 1u);
+        uint gf = g % 48u, ch = gf >> 4, ky = gf & 15u;
+        uint o = ((py * 16u + ky) * p.w + pxx * 16u) * 3u + ch;
+        if (g < 48u) {
+            [[unroll]] for (uint i = 0u; i < 16u; i++) v[i] = p.px.v[o + 3u * i];
+        } else {
+            [[unroll]] for (uint i = 0u; i < 16u; i++) v[i] = p.px1.v[o + 3u * i];
+        }
+    }
+    uint e = ((n >> 6) * KG + g) * 64u + (n & 63u);
+    p.dst.v[2u * e] = uvec4(h2(vec2(v[0], v[1])), h2(vec2(v[2], v[3])), h2(vec2(v[4], v[5])), h2(vec2(v[6], v[7])));
+    p.dst.v[2u * e + 1u] = uvec4(h2(vec2(v[8], v[9])), h2(vec2(v[10], v[11])), h2(vec2(v[12], v[13])), h2(vec2(v[14], v[15])));
+}

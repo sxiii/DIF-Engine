@@ -1,0 +1,74 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Slot cache of a tiered K/V cache (TODO T3): before `attn_sparse` reads, every selected block whose
+// four cells are all cold by its rule (`cell + HOT < position of column 0 + 2048`: read from host
+// memory) and that has no slot yet is copied host → card into a slot, and the slot map says so.
+// `attn_sparse` then reads the block's cells from the slot: the same bytes.
+//
+//   map   u32[blocks]: the block's slot, NONE, or CLAIM while this kernel copies it
+//   owner u32[SLOTS]:  the block in the slot, or NONE
+//   hand  u32:         slots given out so far; a block gets slot hand % SLOTS (first in, first out)
+//   slot planes        K and V, a block = its 4 cells × 2 kv heads back to back, as in the host planes
+//
+// Grid (256, columns): the two waves of workgroup g take selected blocks 2 g and 2 g + 1 of their
+// column. A wave's lane 0 claims the block (compare-and-swap on its map entry: columns that select the
+// same block copy it once), takes the next slot, clears the map entry of the block that held the slot
+// and writes the owner; the wave copies; lane 0 writes the map entry. One dispatch gives out at most
+// 4 × 512 slots, so with SLOTS ≥ 2048 no slot is given twice in it. A block that loses its slot in the
+// dispatch in which another column reads it is read from host memory by that column: the map never
+// names a slot that holds other cells once the dispatch has ended, and nothing reads it before.
+// SLOTS is a power of two (the counter wraps at 2^32).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+// 0: F16 cells (512 B per kv head), 1: Q8_0 cells (272 B)
+layout(constant_id = 0) const uint KVQ8 = 0;
+layout(constant_id = 1) const uint HOT = 4096;
+layout(constant_id = 2) const uint SLOTS = 2048;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer A32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer R128 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer O128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    U32Buf step;   // u32[0] = position of column 0
+    U32Buf sel;    // u32[] selected blocks
+    U32Buf nsel;   // u32[0]
+    A32 map;
+    A32 owner;
+    A32 hand;
+    uint64_t sk;   // slot planes
+    uint64_t sv;
+    uint64_t kh;   // host planes
+    uint64_t vh;
+    uint sel_stride; // u32 words between the columns' sel / nsel
+    uint pad;
+} p;
+const uint NONE = 0xFFFFFFFFu;
+const uint CLAIM = 0xFFFFFFFEu;
+void main() {
+    uint so = gl_WorkGroupID.y * p.sel_stride;
+    uint i = gl_WorkGroupID.x * 2u + gl_SubgroupID;
+    if (i >= p.nsel.v[so]) return;
+    uint b = p.sel.v[so + i];
+    if (b * 4u + 3u + HOT >= p.step.v[0] + 2048u) return;   // attn_sparse reads it from the ring
+    uint l = gl_SubgroupInvocationID;
+    uint was = CLAIM;
+    if (l == 0u) was = atomicCompSwap(p.map.v[b], NONE, CLAIM);
+    if (subgroupBroadcastFirst(was) != NONE) return;        // it has a slot, or another wave copies it
+    uint s = 0u;
+    if (l == 0u) {
+        s = atomicAdd(p.hand.v[0], 1u) % SLOTS;
+        uint old = p.owner.v[s];
+        if (old != NONE) p.map.v[old] = NONE;
+        p.owner.v[s] = b;
+    }
+    s = subgroupBroadcastFirst(s);
+    // a block of a plane: 4 cells × 2 kv heads = 2,176 B (Q8_0) or 4,096 B (F16), in 16-byte words
+    uint n = KVQ8 != 0u ? 136u : 256u;
+    uint64_t from = uint64_t(b) * uint64_t(16u * n), to = uint64_t(s) * uint64_t(16u * n);
+    for (uint t = l; t < n; t += 32u) {
+        O128(p.sk + to).v[t] = R128(p.kh + from).v[t];
+        O128(p.sv + to).v[t] = R128(p.vh + from).v[t];
+    }
+    if (l == 0u) p.map.v[b] = s;
+}

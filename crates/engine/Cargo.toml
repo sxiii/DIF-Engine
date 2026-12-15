@@ -1,0 +1,18 @@
+[package]
+name = "engine"
+description = "GPU engine for Dream-Coder diffusion on RDNA3: f16-tiled weights, fused step forward, MAD-Engine gemm_f16 + diffusion kernels"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gpu = { path = "../gpu" }
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+dream = { path = "../dream" }
+half = "2"
+rayon = "1"
+
+[lints]
+workspace = true

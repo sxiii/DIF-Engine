@@ -1,0 +1,7 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// KT3. Specialize the fused IQ4_XS gate and up tile (64 or 128 threads).
+#include "common.glsl"
+#define TUNE_WG
+#include "gemm_expgu.glsl"
+#include "w16_iq4_xs.glsl"

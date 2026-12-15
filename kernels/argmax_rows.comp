@@ -1,0 +1,46 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Per-row argmax: workgroup = one row of the logits matrix, 256 threads stride over the
+// vocab. Lets the CPU sampling loop skip reading hundreds of MB of logits over GTT —
+// greedy diffusion only needs (max value, argmax index) per row.
+// out: [n][2] f32 — value at 2r, index (as float bits) at 2r+1.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf src;
+    F32Buf dst;
+    uint n;
+    uint vocab;
+    uint pad1;
+    uint pad2;
+} p;
+shared float sv[256];
+shared uint si[256];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.n) return;
+    uint t = gl_LocalInvocationIndex;
+    float m = -3.4e38;
+    uint mi = 0u;
+    for (uint i = t; i < p.vocab; i += 256u) {
+        float x = p.src.v[row * p.vocab + i];
+        if (x > m) {
+            m = x;
+            mi = i;
+        }
+    }
+    sv[t] = m;
+    si[t] = mi;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s && sv[t + s] > sv[t]) {
+            sv[t] = sv[t + s];
+            si[t] = si[t + s];
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        p.dst.v[row * 2u] = sv[0];
+        p.dst.v[row * 2u + 1u] = uintBitsToFloat(si[0]);
+    }
+}

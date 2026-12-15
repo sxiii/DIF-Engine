@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Greedy draft sampler, stage 2 (TODO A5): the best two of the stage-1 pairs → Out as the sort-based sampler
+// writes it at temperature 0 (token, n = 1, ids[0], probs[0] = 1), plus the top-2 logit margin in `margin`
+// (the confidence signal the probabilities cannot give: one candidate always has probability 1; 1e30 when
+// there is no second candidate). `map` != 0: the keys carry shortlist slots, written as token ids map[slot].
+#include "common.glsl"
+#include "sample.glsl"
+layout(local_size_x = 32) in;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf { uint64_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Out {
+    uint token; uint n; float margin; uint pad1;
+    uint ids[64];
+    float probs[64];
+};
+layout(push_constant, scalar) uniform P {
+    U64Buf cand;
+    Out o;
+    U32Buf map;
+    uint groups;
+    uint pad;
+} p;
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    uint64_t k1 = 0ul, k2 = 0ul;
+    for (uint i = 0u; i < 2u * p.groups; i++) {
+        uint64_t b = p.cand.v[i];
+        uint64_t lo = min(k1, b);
+        k1 = max(k1, b);
+        k2 = max(k2, lo);
+    }
+    uint tok = sample_tok(k1);
+    if (uint64_t(p.map) != 0ul && k1 != 0ul) tok = p.map.v[tok];
+    p.o.token = tok;
+    p.o.n = k1 != 0ul ? 1u : 0u;
+    p.o.margin = k2 != 0ul ? sample_logit(k1) - sample_logit(k2) : 1e30;
+    p.o.ids[0] = tok;
+    p.o.probs[0] = 1.0;
+}

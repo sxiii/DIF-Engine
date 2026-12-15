@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Token embedding + hyper-connection init: e = dequant(token_embd[tok]) (Q5_K, 2048 = 8 super-blocks),
+// res[s * 2048 + i] = e[i] for the 4 streams. tok = step word 1. Same arithmetic order as ggml's
+// dequantize_row_q5_K: y = (d * sc) * q - (dmin * m). 8 workgroups (one per super-block) of 256 threads.
+#include "common.glsl"
+#include "kquant.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;   // u32[1] = token id
+    U8Buf emb;     // token_embd, 1408 B per row
+    F32Buf res;    // out f32[4 × 2048]
+} p;
+void main() {
+    // verify window: grid y = column; token of column c = step word 1 + c, res [c][8192]
+    uint col = gl_WorkGroupID.y;
+    uint tok = p.step.v[1u + col];
+    uint sb = gl_WorkGroupID.x, j = gl_LocalInvocationIndex;
+    uint64_t row = uint64_t(p.emb) + uint64_t(tok) * 1408ul + uint64_t(sb) * 176ul;
+    U8Buf b = U8Buf(row);
+    uint w0 = uint(b.v[0]) | (uint(b.v[1]) << 8) | (uint(b.v[2]) << 16) | (uint(b.v[3]) << 24);
+    vec2 dm = unpackHalf2x16(w0);
+    uint sc[3];
+    [[unroll]] for (uint k = 0u; k < 3u; k++) {
+        uint o = 4u + 4u * k;
+        sc[k] = uint(b.v[o]) | (uint(b.v[o + 1u]) << 8) | (uint(b.v[o + 2u]) << 16) | (uint(b.v[o + 3u]) << 24);
+    }
+    uint P = j >> 6, half_ = (j >> 5) & 1u, l = j & 31u;
+    uint qs = uint(b.v[48u + 32u * P + l]);
+    uint qh = uint(b.v[16u + l]);
+    uint q = (half_ == 0u ? (qs & 15u) : (qs >> 4)) | (((qh >> (2u * P + half_)) & 1u) << 4);
+    uvec2 sm = scale_min_k4(2u * P + half_, sc);
+    precise float d1 = dm.x * float(sm.x);
+    precise float m1 = dm.y * float(sm.y);
+    precise float y = d1 * float(q) - m1;
+    uint i = sb * 256u + j;
+    [[unroll]] for (uint s = 0u; s < 4u; s++) p.res.v[8192u * col + s * 2048u + i] = y;
+}

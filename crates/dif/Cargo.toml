@@ -1,0 +1,19 @@
+[package]
+name = "dif"
+description = "DIF-Engine: diffusion LLM inference on RDNA3 (Dream-Coder)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "dif-run"
+path = "src/main.rs"
+
+[dependencies]
+dream = { path = "../dream" }
+tokenizer = { path = "../tokenizer" }
+gguf = { path = "../gguf" }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "dream"
+description = "Dream-Coder (diffusion Qwen2) model: GGUF loading and CPU reference forward"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gguf = { path = "../gguf" }
+quant = { path = "../quant" }
+rayon = "1"
+
+[lints]
+workspace = true

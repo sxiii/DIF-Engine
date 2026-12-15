@@ -1,0 +1,58 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill PLE injection, part 1 (TODO 7.1): gate, gated value and conv input per token and stream, same
+// formulas as ple_mix.comp. Grid (4 streams, T), 256 threads × 8 elements.
+//   vs[t][s] = value[t] · g;  xs[9 + t][s] = rms_norm(vs) · nc      (xs has 9 history rows in front)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf key;    // f32[T][8192] = W_key · emb
+    F32Buf value;  // f32[T][2048] = W_value · emb
+    F32Buf res;    // f32[T][8192]
+    F32Buf nk;     // f32[8192]
+    F32Buf nq;
+    F32Buf nc;
+    F32Buf vs;     // out f32[T][8192]
+    F32Buf xs;     // out f32[9 + T][8192]
+    float eps;
+    uint pad;
+} p;
+shared float part[8];
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) part[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += part[i];
+    return t;
+}
+void main() {
+    uint base = gl_WorkGroupID.x * 2048u, col = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+    float kv[8], qv[8], vv[8];
+    float sk = 0.0, sq = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = t + 256u * j;
+        kv[j] = p.key.v[8192u * col + base + i]; qv[j] = p.res.v[8192u * col + base + i];
+        vv[j] = p.value.v[2048u * col + i];
+        sk += kv[j] * kv[j]; sq += qv[j] * qv[j];
+    }
+    float rk = 1.0 / sqrt(wg_sum(sk) / 2048.0 + p.eps);
+    float rq = 1.0 / sqrt(wg_sum(sq) / 2048.0 + p.eps);
+    float d = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = base + t + 256u * j;
+        d += (kv[j] * rk * p.nk.v[i]) * (qv[j] * rq * p.nq.v[i]);
+    }
+    float sc = wg_sum(d) / sqrt(2048.0);
+    float sg = sc > 0.0 ? 1.0 : (sc < 0.0 ? -1.0 : 0.0);
+    float g = 1.0 / (1.0 + exp(-(sg * sqrt(max(abs(sc), 1e-6)))));
+    float sgv = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) { vv[j] *= g; sgv += vv[j] * vv[j]; }
+    float rg = 1.0 / sqrt(wg_sum(sgv) / 2048.0 + p.eps);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = base + t + 256u * j;
+        p.vs.v[8192u * col + i] = vv[j];
+        p.xs.v[8192u * (9u + col) + i] = vv[j] * rg * p.nc.v[i];
+    }
+}

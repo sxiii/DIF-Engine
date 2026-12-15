@@ -1,0 +1,169 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Experiment form (TODO P4: `ATTN_SPARSE_XP=1`), not the default: the same bits as attn_sparse.comp, 60 %
+// fewer executed instructions in phase 1 and 8-10 % faster in a hot chain, but 41-46 µs per round slower in
+// the verify window at 20K and 64K depth (`bench/results/P4-20261208/`). Kept to time against.
+// Sparse attention, split over cell chunks (flash decoding), for the step, the verify window and the
+// prefill chunks. Cells of a column: the selected blocks' 4 cells each (ascending), then the tail
+// nv·4 .. pos (the token's incomplete block); n ≤ 512·4 + 3. Workgroup (chunk c of 64 cells, 2 · column +
+// kv head j) writes, for each of the 8 q heads of kv head j (GQA 8:1), the partial (m, l, acc[256]) of its
+// cells; attn_combine merges the chunks.
+//
+// Every cell is decoded once per phase for all 8 heads and no reduction runs per cell (TODO 7.7; the
+// first version, one wave per q head with a running max, paid a decode, a wave reduction and an exp per
+// (cell, head) and was bound by instructions, not by memory):
+//   phase 1  lane = cell (2 waves × 32): s[cell][head] = scale · Σ_dim k[cell][dim] · q[head][dim]
+//   phase 2  wave = 4 heads, lane = 2 cells: m = max s, e = exp(s − m), l = Σ e
+//   phase 3  wave = 4 heads, lane = 8 dims: acc[head][dim] = Σ_cell e[cell][head] · v[cell][dim]
+// Step and prefill must use this same kernel: a change of the summation order here (1e-7 after one layer)
+// grows to 1e-2 after 40 layers over a 2,560-token history and moves the gate of TODO 7.5.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+// 0: K/V cache in F16 [cell][2][256]; 1: Q8_0 cells {f16 d[8]; i8 q[256]} per kv head (TODO A8)
+layout(constant_id = 0) const uint KVQ8 = 0;
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer QV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    U32Buf step;   // u32[0] = position of column 0
+    U32Buf sel;    // u32[] selected blocks
+    U32Buf nsel;   // u32[0]
+    QV4 q;         // f32[col][16 × 256] roped queries
+    uint64_t kc;
+    uint64_t vc;
+    F32Buf part;   // out f32 [col][16][n_chunks][258]
+    float scale;
+    uint chunk;    // cells per workgroup: 64
+    uint sel_stride; // u32 words between the columns' sel / nsel
+    uint pad;
+} p;
+const uint NONE = 0xFFFFFFFFu;
+const float NINF = -1.0 / 0.0;
+shared uint cells[64];
+shared float sl[64 * 8];   // s[cell][head]
+shared float el[64 * 8];   // e[cell][head]
+void main() {
+    uint col = gl_WorkGroupID.y >> 1, j = gl_WorkGroupID.y & 1u, c = gl_WorkGroupID.x;
+    uint so = col * p.sel_stride;
+    uint pos = p.step.v[0] + col;
+    uint nv = (pos + 1u) / 4u;
+    uint ns4 = p.nsel.v[so] * 4u;
+    uint n = ns4 + (pos + 1u - nv * 4u);
+    uint w = gl_SubgroupID, l = gl_SubgroupInvocationID;
+    uint pb = (col * 16u + 8u * j) * gl_NumWorkGroups.x + c;   // partial of head hh: (pb + hh · nch) · 258
+    if (c * 64u >= n) {
+        // empty chunk (uniform per workgroup): attn_combine skips m = -inf
+        if (w == 0u && l < 8u) {
+            uint base = (pb + l * gl_NumWorkGroups.x) * 258u;
+            p.part.v[base] = NINF;
+            p.part.v[base + 1u] = 0.0;
+        }
+        return;
+    }
+    // ---- phase 1: lane = cell slot 32 w + l; scores of the 8 q heads
+    {
+        uint slot = 32u * w + l, i = c * 64u + slot;
+        uint cell = i >= n ? NONE : i < ns4 ? p.sel.v[so + (i >> 2)] * 4u + (i & 3u) : nv * 4u + (i - ns4);
+        cells[slot] = cell;
+        uint cc = cell == NONE ? 0u : cell;
+        uint qo = 1024u * col + 512u * j;   // vec4 index of q[col][8 j][0]
+        // The queries are the same for every lane (scalar loads). One pointer per key block and constant
+        // indices behind it: indexed as p.q.v[qo + 64 hh + 8 b + g] the compiler built the 64-bit address
+        // of each of the 64 loads in scalar registers, half of the block's instructions (TODO P1, P4;
+        // that form is attn_sparse.comp). A block's 32 key dims are decoded first and the heads
+        // follow one after the other, so only one head's 32 query floats are live in scalar registers
+        // (heads inside dims, the 8 heads' loads merged and 207 scalar registers spilled). Each head's sum
+        // takes its products in the order of the first form.
+        float s[8];
+        [[unroll]] for (uint hh = 0u; hh < 8u; hh++) s[hh] = 0.0;
+        if (KVQ8 != 0u) {
+            W32 kw = W32(p.kc + uint64_t(cc * 2u + j) * 272ul);
+            for (uint b = 0u; b < 8u; b++) {
+                QV4 qb = QV4(uint64_t(p.q) + uint64_t(qo + 8u * b) * 16ul);
+                vec2 dd = unpackHalf2x16(kw.v[b >> 1]);
+                float d = (b & 1u) == 0u ? dd.x : dd.y;
+                vec4 x[8];
+                [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                    int a = int(kw.v[4u + 8u * b + g]);
+                    x[g] = vec4(bitfieldExtract(a, 0, 8), bitfieldExtract(a, 8, 8),
+                                bitfieldExtract(a, 16, 8), bitfieldExtract(a, 24, 8));
+                }
+                [[unroll]] for (uint hh = 0u; hh < 8u; hh++) {
+                    float t = 0.0;
+                    [[unroll]] for (uint g = 0u; g < 8u; g++) t += dot(x[g], qb.v[64u * hh + g]);
+                    s[hh] += d * t;
+                }
+            }
+        } else {
+            W32 kw = W32(p.kc + uint64_t(cc * 2u + j) * 512ul);
+            // sums in blocks of 32 dims like the Q8_0 path (one running sum over 256 products was 3× less
+            // accurate than attn_sparse's sum over lanes against the CPU softmax)
+            for (uint b = 0u; b < 8u; b++) {
+                QV4 qb = QV4(uint64_t(p.q) + uint64_t(qo + 8u * b) * 16ul);
+                vec4 x[8];
+                [[unroll]] for (uint g = 0u; g < 8u; g++)
+                    x[g] = vec4(unpackHalf2x16(kw.v[16u * b + 2u * g]), unpackHalf2x16(kw.v[16u * b + 2u * g + 1u]));
+                [[unroll]] for (uint hh = 0u; hh < 8u; hh++) {
+                    float t = 0.0;
+                    [[unroll]] for (uint g = 0u; g < 8u; g++) t += dot(x[g], qb.v[64u * hh + g]);
+                    s[hh] += t;
+                }
+            }
+        }
+        [[unroll]] for (uint hh = 0u; hh < 8u; hh++) sl[slot * 8u + hh] = cell == NONE ? NINF : s[hh] * p.scale;
+    }
+    barrier();
+    // ---- phase 2: wave = heads 4 w .. 4 w + 3; lane = cells 2 l, 2 l + 1
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        uint hh = 4u * w + k;
+        float a = sl[(2u * l) * 8u + hh], b = sl[(2u * l + 1u) * 8u + hh];
+        float m = subgroupMax(max(a, b));
+        float ea = exp(a - m), eb = exp(b - m);
+        float sum = subgroupAdd(ea + eb);
+        el[(2u * l) * 8u + hh] = ea;
+        el[(2u * l + 1u) * 8u + hh] = eb;
+        if (l == 0u) {
+            uint base = (pb + hh * gl_NumWorkGroups.x) * 258u;
+            p.part.v[base] = m;
+            p.part.v[base + 1u] = sum;
+        }
+    }
+    barrier();
+    // ---- phase 3: wave = heads 4 w .. 4 w + 3; lane = dims 8 l .. 8 l + 7
+    {
+        float acc[4][8];
+        [[unroll]] for (uint k = 0u; k < 4u; k++)
+            [[unroll]] for (uint t = 0u; t < 8u; t++) acc[k][t] = 0.0;
+        uint n_here = min(64u, n - c * 64u);
+        for (uint i = 0u; i < n_here; i++) {
+            uint cell = cells[i];
+            float x[8];
+            float d = 1.0;
+            if (KVQ8 != 0u) {
+                W32 vw = W32(p.vc + uint64_t(cell * 2u + j) * 272ul);
+                vec2 dd = unpackHalf2x16(vw.v[l >> 3]);
+                d = ((l >> 2) & 1u) == 0u ? dd.x : dd.y;
+                int a = int(vw.v[4u + 2u * l]), b = int(vw.v[5u + 2u * l]);
+                [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                    x[t] = float(bitfieldExtract(a, int(8u * t), 8));
+                    x[4u + t] = float(bitfieldExtract(b, int(8u * t), 8));
+                }
+            } else {
+                W32 vw = W32(p.vc + uint64_t(cell * 2u + j) * 512ul);
+                [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                    vec2 v = unpackHalf2x16(vw.v[4u * l + t]);
+                    x[2u * t] = v.x;
+                    x[2u * t + 1u] = v.y;
+                }
+            }
+            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                float e = el[i * 8u + 4u * w + k] * d;
+                [[unroll]] for (uint t = 0u; t < 8u; t++) acc[k][t] += e * x[t];
+            }
+        }
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uint base = (pb + (4u * w + k) * gl_NumWorkGroups.x) * 258u + 2u + 8u * l;
+            [[unroll]] for (uint t = 0u; t < 8u; t++) p.part.v[base + t] = acc[k][t];
+        }
+    }
+}

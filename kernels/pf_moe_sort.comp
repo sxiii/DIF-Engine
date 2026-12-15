@@ -1,0 +1,63 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill MoE (TODO 7.3): groups the (token, hit) slots of a chunk by expert. One workgroup, thread = expert.
+//   in   ids[slot]            expert of slot = 8 · token + hit
+//   out  pair_of_slot[slot]   position of the slot in expert order
+//        slot_of_pair[pair]   its inverse; 0xFFFFFFFF for padding (each expert's run is padded to a
+//                             multiple of 16 pairs so a wave tile never mixes experts)
+//        items[i] = (expert, first pair, pairs (multiple of 16, ≤ 128), 0): the work list of the expert
+//                   GEMM, at most 128 pairs per item; unused items have 0 pairs
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer UV4 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    UV4 ids;             // u32[slots], 16-byte aligned, slots a multiple of 16
+    CU32 pair_of_slot;
+    CU32 slot_of_pair;   // u32[max_pairs]
+    CU32 items;          // u32[max_items][4]
+    uint slots;
+    uint max_pairs;      // multiple of 256
+    uint max_items;
+    uint pad;
+} p;
+shared uint cnt[256];
+void main() {
+    uint e = gl_LocalInvocationIndex;
+    // Both scans read 16 slots per iteration in four independent 16-byte loads: one load per slot made
+    // each thread wait for 8,192 loads in a row (450 µs per layer, more than the router and shared expert).
+    uvec4 ev = uvec4(e);
+    uint c = 0u;
+    for (uint s = 0u; s < p.slots / 4u; s += 4u) {
+        ivec4 m = ivec4(equal(p.ids.v[s], ev)) + ivec4(equal(p.ids.v[s + 1u], ev))
+                + ivec4(equal(p.ids.v[s + 2u], ev)) + ivec4(equal(p.ids.v[s + 3u], ev));
+        c += uint(m.x + m.y + m.z + m.w);
+    }
+    cnt[e] = c;
+    for (uint i = e; i < p.max_pairs; i += 256u) p.slot_of_pair.v[i] = 0xFFFFFFFFu;
+    for (uint i = e; i < p.max_items; i += 256u) p.items.v[4u * i + 2u] = 0u;
+    memoryBarrierBuffer();
+    barrier();
+    uint off = 0u, ib = 0u;
+    for (uint i = 0u; i < e; i++) {
+        off += (cnt[i] + 15u) & ~15u;
+        ib += (cnt[i] + 127u) >> 7;
+    }
+    uint n = 0u;
+    for (uint s = 0u; s < p.slots / 4u; s += 4u) {
+        uvec4 q[4] = uvec4[4](p.ids.v[s], p.ids.v[s + 1u], p.ids.v[s + 2u], p.ids.v[s + 3u]);
+        if (any(equal(q[0], ev)) || any(equal(q[1], ev)) || any(equal(q[2], ev)) || any(equal(q[3], ev)))
+            for (uint j = 0u; j < 16u; j++)
+                if (q[j >> 2][j & 3u] == e) {
+                    p.pair_of_slot.v[4u * s + j] = off + n;
+                    p.slot_of_pair.v[off + n] = 4u * s + j;
+                    n++;
+                }
+    }
+    uint padded = (c + 15u) & ~15u;
+    for (uint q = 0u; 128u * q < padded; q++) {
+        p.items.v[4u * (ib + q)] = e;
+        p.items.v[4u * (ib + q) + 1u] = off + 128u * q;
+        p.items.v[4u * (ib + q) + 2u] = min(128u, padded - 128u * q);
+    }
+}

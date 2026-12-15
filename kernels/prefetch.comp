@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Cache warm-up (TODO 5.2): reads bytes [addr, addr + n) with 16-byte loads so that a later, dependent
+// kernel finds them in L2 / the Infinity Cache. Recorded without a barrier next to independent work.
+// The loads feed an XOR that is written only if it equals a value it never takes (keeps them alive).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer U128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    U128 src;     // 16-byte aligned
+    U32Buf sink;  // u32[1], never written in practice
+    uint n16;     // number of 16-byte chunks
+    uint per;     // chunks per thread
+} p;
+void main() {
+    uint base = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+    uvec4 acc = uvec4(0u);
+    for (uint k = 0u; k < p.per; k++) {
+        uint i = base + k * stride;
+        if (i < p.n16) acc ^= p.src.v[i];
+    }
+    uint x = acc.x ^ acc.y ^ acc.z ^ acc.w;
+    if (x == 0x9e3779b9u && base == 0xffffffffu) p.sink.v[0] = x;
+}

@@ -1,0 +1,110 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Indexer top-k above 32,768 blocks, stage 2 of 2 (TODO Q7): the k (= 512) best of the slices' candidates
+// that `attn_topk_wide1.comp` left in the score array (slice s: scores at [s · 32768, + k), block indices
+// at [s · 32768 + k, + 2k)), written in ascending block order with the count, as `attn_topk` writes them.
+// The candidates are in ascending block order (slices ascending, each list ascending, padding last), so
+// `attn_topk`'s rule on the candidate index — larger score first, the lower index on ties — is the rule
+// on the block index. The context needs `slices = ceil(stride / 32768)` slices (the last one short for
+// contexts that are no multiple of 131,072; at most 16 slices, 8,192 candidates, 8 keys per thread, a
+// context of 2,097,152).
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;   // u32[0] = position
+    U32Buf score;  // candidates, see above
+    U32Buf sel;    // out u32[k] selected blocks, ascending
+    U32Buf nsel;   // out u32[0] = k
+    uint k;
+    uint stride;   // blocks between the columns' score arrays
+    uint slices;   // slices stage 1 wrote candidates for (ceil(stride / 32768))
+} p;
+#define MAXPER 8u
+#define SLICE 32768u
+shared uint hist[2048];
+shared uint sh_prefix;
+shared uint sh_remain;
+shared uint wsum[32];
+
+// Exclusive prefix sum over the workgroup (thread order).
+uint scan_excl(uint v) {
+    uint inc = subgroupInclusiveAdd(v);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) wsum[gl_SubgroupID] = inc;
+    barrier();
+    uint w = gl_SubgroupInvocationID < gl_NumSubgroups ? wsum[gl_SubgroupInvocationID] : 0u;
+    uint woff = subgroupShuffle(subgroupExclusiveAdd(w), gl_SubgroupID);
+    barrier();
+    return woff + inc - v;
+}
+
+// Address of candidate i's score; its block index is p.k words further.
+uint cand(uint sco, uint i) { return sco + (i / p.k) * SLICE + i % p.k; }
+
+void main() {
+    uint col = gl_WorkGroupID.x;
+    uint so = col * (p.k + 4u), sco = col * p.stride;
+    uint lid = gl_LocalInvocationIndex;
+    uint nvt = (p.step.v[0] + col + 1u) / 4u;
+    if (nvt <= p.k) {
+        // every block is taken, as in `attn_topk`
+        for (uint b = lid; b < nvt; b += 1024u) p.sel.v[so + b] = b;
+        if (lid == 0u) p.nsel.v[so] = nvt;
+        return;
+    }
+    uint nv = p.slices * p.k;   // candidates: every slice wrote k of them, padding last
+    uint per = (nv + 1023u) / 1024u;
+    uint b0 = min(lid * per, nv);
+    uint n = min(b0 + per, nv) - b0;
+    uint key[MAXPER];
+    [[unroll]] for (uint j = 0u; j < MAXPER; j++) key[j] = j < per ? p.score.v[cand(sco, min(b0 + j, nv - 1u))] : 0u;
+
+    uint prefix = 0u, mask = 0u, remain = p.k;
+    [[unroll]] for (uint ps = 0u; ps < 3u; ps++) {
+        uint shift = ps == 0u ? 21u : (ps == 1u ? 10u : 0u);
+        uint nb = ps == 2u ? 1024u : 2048u;
+        hist[lid] = 0u;
+        hist[lid + 1024u] = 0u;
+        barrier();
+        [[unroll]] for (uint j = 0u; j < MAXPER; j++)
+            if (j < n && (key[j] & mask) == prefix) atomicAdd(hist[(key[j] >> shift) & (nb - 1u)], 1u);
+        barrier();
+        // thread t holds bins nb-1-2t and nb-2-2t: the scan in thread order counts the keys above them
+        bool own = 2u * lid < nb;
+        uint hi = own ? nb - 1u - 2u * lid : 1u;
+        uint chi = own ? hist[hi] : 0u, clo = own ? hist[hi - 1u] : 0u;
+        uint above = scan_excl(chi + clo);
+        if (own && above < remain && remain <= above + chi + clo) {
+            bool inhi = above + chi >= remain;
+            sh_prefix = prefix | ((inhi ? hi : hi - 1u) << shift);
+            sh_remain = remain - above - (inhi ? 0u : chi);
+        }
+        barrier();
+        prefix = sh_prefix;
+        remain = sh_remain;
+        mask |= (nb - 1u) << shift;
+    }
+    // prefix = the k-th largest key T; take every key > T and the first `remain` keys == T by index.
+    uint ne = 0u, ng = 0u;
+    [[unroll]] for (uint j = 0u; j < MAXPER; j++) {
+        if (j < n) {
+            ne += key[j] == prefix ? 1u : 0u;
+            ng += key[j] > prefix ? 1u : 0u;
+        }
+    }
+    uint pk = scan_excl(ne | (ng << 16u));
+    uint er = pk & 0xFFFFu;
+    uint off = (pk >> 16u) + min(er, remain);
+    uint e = er;
+    [[unroll]] for (uint j = 0u; j < MAXPER; j++) {
+        if (j < n) {
+            bool take = key[j] > prefix;
+            if (key[j] == prefix) {
+                take = e < remain;
+                e++;
+            }
+            if (take) p.sel.v[so + off++] = p.score.v[cand(sco, b0 + j) + p.k];
+        }
+    }
+    if (lid == 0u) p.nsel.v[so] = p.k;
+}

@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// KT3. Keep the serving pipeline fixed while measuring the other workgroup sizes.
+#define TUNE_WG
+#include "pf_gdn_delta.glsl"

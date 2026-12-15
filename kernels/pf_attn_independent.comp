@@ -1,0 +1,7 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Optional Q8 prefill variant. A query owns its 128-cell partials and sees only
+// its sorted top-k list plus the valid tail. A change to the next query or a
+// chunk boundary cannot reorder this query's cells. Same WMMA format as pf_attn_pair.
+#define INDEPENDENT
+#include "pf_attn_tiles.glsl"

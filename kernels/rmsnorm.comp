@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y[pos][c] = w[c] * x[pos][c] / sqrt(mean(x[pos]^2) + eps). One workgroup (256 threads) per position.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf x;
+    F32Buf w;
+    F32Buf y;
+    uint n;
+    uint h;
+    float eps;
+    uint pad;
+} p;
+shared float red[8];
+void main() {
+    uint pos = gl_WorkGroupID.x;
+    if (pos >= p.n) return;
+    uint i = gl_LocalInvocationIndex;
+    float sum = 0.0;
+    for (uint c = i; c < p.h; c += 256u) {
+        float v = p.x.v[pos * p.h + c];
+        sum += v * v;
+    }
+    sum = subgroupAdd(sum);
+    if (i % 32u == 0u) red[i / 32u] = sum;
+    barrier();
+    float total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = inversesqrt(total / float(p.h) + p.eps);
+    for (uint c = i; c < p.h; c += 256u) {
+        p.y.v[pos * p.h + c] = p.w.v[c] * p.x.v[pos * p.h + c] * inv;
+    }
+}

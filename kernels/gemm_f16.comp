@@ -1,0 +1,140 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill GEMM (TODO 7.2): C[n][m] = Σ_k A[m][k] · B[n][k] on the 16×16×16 cooperative-matrix (WMMA) path,
+// f16 operands, f32 accumulation.
+//   A = weights, f16 tiles from inc/dq.glsl:  [row tile of 64][k / 16][row in tile][16]
+//   B = activations, f16 tiles from pack16:   [token tile of 64][k / 16][token in tile][16]
+//   C = f32 token-major, c_stride floats between tokens (≥ M)
+// One wave owns TM × TN accumulators (16·TM rows × 16·TN tokens), TM, TN ∈ {1, 2, 4}; with 4 × 4 it reads one
+// sequential stream of each operand (with strided row-major operands the same kernel ran 2.4× slower on the
+// 50 MB qkvz matrix). Small matrices take smaller wave tiles so that enough waves run (a wave needs
+// K / 16 serial steps whatever the matrix size). M and N are multiples of 64.
+// Grid: x = token wave tiles / (WG / 32), y = row wave tiles, z = K segments.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint TM = 4;
+layout(constant_id = 2) const uint TN = 4;
+// 1: split operands (inc/f16split.glsl): C = A_hi·B_hi + (A_hi·B_lo + A_lo·B_hi) / 4096, the lo products in
+// their own accumulators (the lo·lo term, 2^-24 relative, is dropped). 3× the products, about 22-bit operands.
+layout(constant_id = 3) const uint SPLIT = 0;
+// Published split path is 1. Modes 2 and 3 isolate one correction for precision/performance tests.
+const bool WEIGHT_LO = SPLIT == 1u || SPLIT == 2u;
+const bool ACTIVATION_LO = SPLIT == 1u || SPLIT == 3u;
+// Forms of todo/2026-12-09-prefill.md F15; the defaults are the form before, and every form adds the same
+// products to an accumulator in the same order (equal bits).
+// WM: waves of a workgroup along the rows (1, 2, 4, 8 of WG / 32). A workgroup's block of C is
+// 64·WM rows × 64·(WG / 32 / WM) tokens at 4 × 4 tiles: 64 × 512 with 1, 128 × 256 with 2.
+layout(constant_id = 4) const uint WM = 1;
+// 1: grid x counts the row blocks and y the token blocks (x runs fastest: the token block's activations
+// stay in the cache while the weights stream past once; 0 is the other way round).
+layout(constant_id = 5) const uint XROWS = 0;
+// > 0: K runs in straight blocks of AHEAD k-steps (the host gives a K range that is a multiple), and
+// inside a block the operands of the next step are loaded before the products that hide the wait: the
+// weight tiles at the step's start, each activation tile after the last product of the tile it replaces.
+// Single f16 only (SPLIT 0).
+layout(constant_id = 6) const uint AHEAD = 0;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+    uint M;
+    uint N;
+    uint K;
+    uint c_stride;
+    uint64_t a_lo;   // lo tiles (SPLIT)
+    uint64_t b_lo;
+    uint kseg;       // k-steps (16 columns) per segment, 0 = all of K in one
+    uint c_seg;      // floats between the outputs of two segments
+} p;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16 { float16_t v[]; };
+
+void main() {
+    uint wave = gl_LocalInvocationIndex / 32u;
+    // wave tile (mt, nt) in units of 16·TM rows and 16·TN tokens; the operand layouts are always in tiles of 64
+    uint wn = WG / 32u / WM;
+    uint gm = XROWS != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y, gn = XROWS != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x;
+    uint mt = gm * WM + wave / wn, nt = gn * wn + wave % wn;
+    uint m0 = mt * 16u * TM, n0 = nt * 16u * TN;
+    if (m0 >= p.M || n0 >= p.N) return;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[TM * TN];
+    [[unroll]] for (uint i = 0u; i < TM * TN; i++)
+        acc[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acl[SPLIT != 0u ? TM * TN : 1u];
+    [[unroll]] for (uint i = 0u; i < (SPLIT != 0u ? TM * TN : 1u); i++)
+        acl[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    A16 A = A16(p.a), B = A16(p.b), AL = A16(p.a_lo), BL = A16(p.b_lo);
+    uint kg = p.K / 16u;
+    uint ao = (m0 / 64u) * kg * 1024u + ((m0 % 64u) / 16u) * 256u;
+    uint bo = (n0 / 64u) * kg * 1024u + ((n0 % 64u) / 16u) * 256u;
+    // K segments (grid z): a product with a long K and few rows (mixer down: 8192 × 260) has too few waves
+    // for its K / 16 serial steps; each segment writes its own partial C and the reader adds them in order.
+    uint seg = gl_WorkGroupID.z;
+    uint k0 = seg * p.kseg, k1 = p.kseg == 0u ? kg : min(k0 + p.kseg, kg);
+    if (AHEAD != 0u) {
+        for (uint kb = k0; kb < k1; kb += AHEAD) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am[TM], an[TM];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm[TN], bn[TN];
+            [[unroll]] for (uint i = 0u; i < TM; i++)
+                coopMatLoad(am[i], A.v, ao + kb * 1024u + 256u * i, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < TN; j++)
+                coopMatLoad(bm[j], B.v, bo + kb * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint s = 0u; s < AHEAD; s++) {
+                bool more = s + 1u < AHEAD;
+                uint kn = kb + s + 1u;
+                if (more)
+                    [[unroll]] for (uint i = 0u; i < TM; i++)
+                        coopMatLoad(an[i], A.v, ao + kn * 1024u + 256u * i, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < TN; j++) {
+                    [[unroll]] for (uint i = 0u; i < TM; i++)
+                        acc[i * TN + j] = coopMatMulAdd(am[i], bm[j], acc[i * TN + j]);
+                    if (more)
+                        coopMatLoad(bn[j], B.v, bo + kn * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                if (more) {
+                    [[unroll]] for (uint i = 0u; i < TM; i++) am[i] = an[i];
+                    [[unroll]] for (uint j = 0u; j < TN; j++) bm[j] = bn[j];
+                }
+            }
+        }
+    } else
+    for (uint k = k0; k < k1; k++) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am[TM];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm[TN];
+        [[unroll]] for (uint i = 0u; i < TM; i++)
+            coopMatLoad(am[i], A.v, ao + k * 1024u + 256u * i, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0u; j < TN; j++)
+            coopMatLoad(bm[j], B.v, bo + k * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0u; i < TM; i++)
+            [[unroll]] for (uint j = 0u; j < TN; j++)
+                acc[i * TN + j] = coopMatMulAdd(am[i], bm[j], acc[i * TN + j]);
+        if (SPLIT != 0u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> al[TM];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bl[TN];
+            if (WEIGHT_LO)
+                [[unroll]] for (uint i = 0u; i < TM; i++)
+                    coopMatLoad(al[i], AL.v, ao + k * 1024u + 256u * i, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            if (ACTIVATION_LO)
+                [[unroll]] for (uint j = 0u; j < TN; j++)
+                    coopMatLoad(bl[j], BL.v, bo + k * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < TM; i++)
+                [[unroll]] for (uint j = 0u; j < TN; j++) {
+                    if (ACTIVATION_LO) acl[i * TN + j] = coopMatMulAdd(am[i], bl[j], acl[i * TN + j]);
+                    if (WEIGHT_LO) acl[i * TN + j] = coopMatMulAdd(al[i], bm[j], acl[i * TN + j]);
+                }
+        }
+    }
+    if (SPLIT != 0u)
+        [[unroll]] for (uint i = 0u; i < TM * TN; i++) acc[i] = acc[i] + acl[i] * (1.0 / 4096.0);
+    F32Buf C = F32Buf(p.c);
+    [[unroll]] for (uint i = 0u; i < TM; i++)
+        [[unroll]] for (uint j = 0u; j < TN; j++)
+            coopMatStore(acc[i * TN + j], C.v, seg * p.c_seg + (n0 + 16u * j) * p.c_stride + m0 + 16u * i, p.c_stride,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+}

@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Repetition / frequency / presence penalties over the last n_hist (<= 64) tokens, in place on the logits,
+// exactly as llama.cpp's penalties sampler: l = l <= 0 ? l * repeat : l / repeat; l -= count * freq + present.
+// One workgroup of 64 threads; thread i handles hist[i] if it is that token's first occurrence.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Params {
+    float temp; int top_k; float top_p; float min_p;
+    float repeat; float freq; float present; uint n_hist;
+    double rnd;
+    uint hist[64];
+};
+layout(push_constant, scalar) uniform P {
+    F32Buf logits;
+    Params prm;
+} p;
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    uint n = min(p.prm.n_hist, 64u);
+    if (i >= n) return;
+    uint tok = p.prm.hist[i];
+    bool first = true;
+    uint cnt = 0u;
+    for (uint j = 0u; j < n; j++) {
+        if (p.prm.hist[j] == tok) {
+            cnt++;
+            if (j < i) first = false;
+        }
+    }
+    if (!first) return;
+    precise float l = p.logits.v[tok];
+    l = l <= 0.0 ? l * p.prm.repeat : l / p.prm.repeat;
+    l -= float(cnt) * p.prm.freq + p.prm.present;
+    p.logits.v[tok] = l;
+}

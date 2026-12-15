@@ -1,0 +1,123 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vision tower (TODO V5): full self-attention of one head over all patches on the cooperative-matrix path.
+//   o[q] = Σ_k softmax_k(Q[q] · K[k]) · V[k]         q, k over the n patches; Q carries 1 / sqrt(72)
+// Operands from vit_qkv: f16 [which][head][patch tile of 16][g < 5][patch][16] (72 dims padded to 80).
+// One wave = 32 queries of one head (2 tiles); it walks the keys in chunks of 64 (4 tiles):
+//   1. scores  S[2 × 4 tiles] = Σ_g Q_g · K_gᵀ                      40 products, f32 accumulators -> LDS
+//   2. lane = one query: chunk maximum, running maximum m (online softmax), p = exp(s − m), l = l · r + Σ p
+//      with r = exp(m_old − m); p · 1024 as f16 -> LDS (1024: keeps small weights out of the f16 subnormals)
+//   3. if any query's maximum moved: the output accumulators go through LDS and each lane scales its row by r
+//   4. output  O[2 tiles × 5] += P · V_g                             40 products
+// and at the end o = O / (1024 l), f32 [patch][head · 72 + d].  Keys ≥ n are masked; queries ≥ n write nothing.
+// Grid: x = n_pad / 32 waves, y = head. A wave streams its head's whole K and V (320 B per patch): with all
+// 16 heads in one dispatch 20 MB are live at 4032 patches and the kernel is bound by memory (72 ms of a
+// 133 ms encode, 29 ms with the keys cached). All 16 heads go in one dispatch: fewer are slower (TODO V10).
+#include "common.glsl"
+#include "f16split.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t qkv;    // f16, vit_qkv's layout
+    F32Buf o;        // out f32 [n][1152]
+    uint n;
+    uint n_pad;      // multiple of 64
+    uint head0;      // first head of this dispatch (grid y = head − head0)
+    uint pad;
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer A16 { float16_t v[]; };
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+// Key tiles per chunk (4 or 8): fewer, longer chunks reload Q and test the maxima less often.
+layout(constant_id = 0) const uint KT = 4;
+// Timing ablations (TODO V10; the output is then wrong): 1 = no softmax arithmetic (p = 1), 2 = no output
+// products, 3 = every chunk reads the first key tiles (K and V always in the cache), 4 = 1 + 2.
+layout(constant_id = 1) const uint ABL = 0;
+const uint QT = 2u, G = 5u, HD = 72u;
+const float PS = 1024.0;
+// scores [q tile][key tile][q][key]; later the output accumulators [q tile][g][q][dim] (the scores are
+// spent by then)
+shared float sl[QT * 256 * (KT > G ? KT : G)];
+shared uint pl[QT * KT * 128];    // p as f16 pairs, in the scores' order
+#define ol sl
+void main() {
+    uint head = p.head0 + gl_WorkGroupID.y, l = gl_SubgroupInvocationID;
+    uint q0 = gl_WorkGroupID.x * 16u * QT;
+    uint qt = l >> 4, qr = l & 15u, query = q0 + l;
+    uint64_t plane = uint64_t(p.n_pad) * 160ul;           // bytes of one (which, head)
+    A16 Q = A16(p.qkv + uint64_t(head) * plane);
+    A16 K = A16(p.qkv + uint64_t(16u + head) * plane);
+    A16 V = A16(p.qkv + uint64_t(32u + head) * plane);
+    ACC acc[QT * G];
+    [[unroll]] for (uint i = 0u; i < QT * G; i++) acc[i] = ACC(0.0);
+    float m = -1.0 / 0.0, lsum = 0.0;
+    for (uint k0 = 0u; k0 < p.n; k0 += 16u * KT) {
+        // ---- 1. scores
+        ACC s[QT * KT];
+        [[unroll]] for (uint i = 0u; i < QT * KT; i++) s[i] = ACC(0.0);
+        [[unroll]] for (uint g = 0u; g < G; g++) {
+            MA a[QT];
+            MB b[KT];
+            [[unroll]] for (uint i = 0u; i < QT; i++)
+                coopMatLoad(a[i], Q.v, (((q0 >> 4) + i) * G + g) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < KT; j++)
+                coopMatLoad(b[j], K.v, (((ABL == 3u ? 0u : k0 >> 4) + j) * G + g) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < QT; i++)
+                [[unroll]] for (uint j = 0u; j < KT; j++)
+                    s[i * KT + j] = coopMatMulAdd(a[i], b[j], s[i * KT + j]);
+        }
+        [[unroll]] for (uint i = 0u; i < QT * KT; i++)
+            coopMatStore(s[i], sl, i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        // ---- 2. this lane's query against the chunk's 64 keys
+        uint kt0 = ABL == 3u ? 0u : k0 >> 4;
+        float mc = -1.0 / 0.0;
+        uint so = qt * KT * 256u + qr * 16u;
+        [[unroll]] for (uint j = 0u; j < KT; j++)
+            [[unroll]] for (uint t = 0u; t < 16u; t++)
+                if (k0 + 16u * j + t < p.n && (ABL & 5u) != 1u) mc = max(mc, sl[so + j * 256u + t]);
+        float mn = (ABL & 5u) == 1u ? 0.0 : max(m, mc);
+        float r = exp(m - mn);
+        m = mn;
+        float sum = 0.0;
+        [[unroll]] for (uint j = 0u; j < KT; j++)
+            [[unroll]] for (uint t = 0u; t < 16u; t += 2u) {
+                uint key = k0 + 16u * j + t;
+                vec2 e = (ABL & 5u) == 1u ? vec2(1.0) : exp(vec2(sl[so + j * 256u + t], sl[so + j * 256u + t + 1u]) - mn);
+                e = mix(vec2(0.0), e, lessThan(uvec2(key, key + 1u), uvec2(p.n)));
+                sum += e.x + e.y;
+                pl[(so + j * 256u + t) >> 1] = h2(e * PS);
+            }
+        lsum = lsum * r + sum;
+        // ---- 3. rescale the output rows when a maximum moved
+        if (k0 != 0u && subgroupAny(r != 1.0)) {
+            [[unroll]] for (uint i = 0u; i < QT * G; i++)
+                coopMatStore(acc[i], ol, i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint g = 0u; g < G; g++)
+                [[unroll]] for (uint t = 0u; t < 16u; t++) ol[(qt * G + g) * 256u + qr * 16u + t] *= r;
+            [[unroll]] for (uint i = 0u; i < QT * G; i++)
+                coopMatLoad(acc[i], ol, i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        // ---- 4. output
+        if (ABL != 2u && ABL != 4u) [[unroll]] for (uint j = 0u; j < KT; j++) {
+            MA pa[QT];
+            MB vb[G];
+            [[unroll]] for (uint i = 0u; i < QT; i++)
+                coopMatLoad(pa[i], pl, (i * KT + j) * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint g = 0u; g < G; g++)
+                coopMatLoad(vb[g], V.v, ((kt0 + j) * G + g) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint i = 0u; i < QT; i++)
+                [[unroll]] for (uint g = 0u; g < G; g++)
+                    acc[i * G + g] = coopMatMulAdd(pa[i], vb[g], acc[i * G + g]);
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < QT * G; i++)
+        coopMatStore(acc[i], ol, i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    if (query >= p.n) return;
+    float inv = 1.0 / (PS * lsum);
+    for (uint d = 0u; d < HD; d++)
+        p.o.v[query * 1152u + head * HD + d] = ol[(qt * G + (d >> 4)) * 256u + qr * 16u + (d & 15u)] * inv;
+}

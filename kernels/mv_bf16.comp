@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y = W x for BF16 weights; decoder in inc/unit_bf16.glsl.
+#include "common.glsl"
+#include "matvec.glsl"
+#include "unit_bf16.glsl"

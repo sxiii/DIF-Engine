@@ -1,0 +1,129 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Fused HC mixer part A for Q8_0 down(+inject) weights (TODO 5.5, 2026-12-06; load order TODO K5,
+// 2026-12-08): same inputs and the same `fin` output as inc/hc_down.glsl (formulas there), without K slices,
+// `part` and the last-workgroup tail.
+// A workgroup sees the whole K: lane t owns Q8_0 block t of a row (floats 32 t .. 32 t + 31; wave w = floats
+// 1024 w .., stream w / 2), computes its 32 activations x = r · gamma per column itself and keeps them in
+// registers, and all lanes take the rows of the workgroup's row group together:
+//   grid (⌈rows / RPG⌉): rows [g · RPG, (g + 1) · RPG)
+// Per row a wave reduces its 32 block dots with xor shuffles into shared memory; at the end
+//   li[row] = Σ_s scale[s] · (wave 2s + wave 2s + 1),  scale[s] = 1 / sqrt(Σ r² of stream s / 2048 + eps)
+// is formed in the workgroup (every workgroup has all of r), so `fin` is written directly:
+//   lo[j] = silu(li[j] / 4) (j < 256) | inj_out[j] = li[256 + j] / 4 | scale[4]
+// Columns (TODO 6.3): each block is loaded once and dotted with every column in the same order.
+// Load order (K5): with 44 workgroups of 8 waves the card holds ≈ 2 waves per SIMD, so nothing hides a
+// memory round trip; the kernel's time was the number of round trips in a row. The first form waited 8
+// times in its prologue (one branch per 16-byte load of the combine) and once per row of the walk (one row
+// requested ahead). Here every load of the workgroup is issued at the start, without a branch between
+// them: the RPG rows' blocks (rows past the matrix read its last row and are not stored), then r, outv
+// and gamma (outv from r's address when there is no combine, and not used). The arithmetic is the first
+// form's, term for term and in the same order (xp_hc_down_q8_0.comp; `HC_XP=1` runs it).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+layout(constant_id = 0) const uint LPR = 32;   // unused here (kept: same spec ids as hc_down.glsl)
+layout(constant_id = 1) const uint NCOL = 1;
+layout(constant_id = 2) const uint RPG = 6;    // rows per workgroup, ≤ 8
+const uint EPI = RPG > 4u ? RPG : 4u;          // epilogue lanes per column
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer V4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    V4 res;          // f32[8192] residual in
+    V4 outv;         // f32[2048] sublayer output to combine, or 0
+    F32Buf inj;      // f32[4] its inject logits
+    V4 gamma;        // f32[8192]
+    uint64_t w;      // down(+inject) rows, K = 8192
+    uint64_t part;   // unused
+    uint64_t counter; // unused
+    F32Buf fin;      // out f32[264]: lo[256] | inj_out[4] | scale[4]
+    uint row_bytes;
+    uint units;      // unused
+    uint rows;
+    float eps;
+} p;
+shared float red[NCOL * 8];
+shared float pw[NCOL * RPG * 8];
+#include "ordered_sum.glsl"
+void main() {
+    uint t = gl_LocalInvocationIndex, wave = t >> 5, s = t >> 6;
+    bool comb = uint64_t(p.outv) != 0ul;
+    uint r0 = gl_WorkGroupID.x * RPG, nr = min(p.rows, r0 + RPG) - min(p.rows, r0);   // uniform
+    // 1. the blocks of all rows of the group; odd blocks start 2 bytes into an aligned word
+    bool odd = (t & 1u) != 0u;
+    uint64_t wa = p.w + uint64_t((34u * t) & ~3u);
+    uint q[RPG][9];
+    [[unroll]] for (uint i = 0u; i < RPG; i++) {
+        uint64_t ra = wa + uint64_t(min(r0 + i, p.rows - 1u)) * uint64_t(p.row_bytes);
+        uvec4 u0 = W32V4(ra).v[0], u1 = W32V4(ra).v[1];
+        q[i] = uint[9](u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w, W32(ra).v[8]);
+    }
+    // 2. per column r, outv and its inject logit, then the activations and the stream sums of squares
+    // (written per column so the compiler can bring the loads of later columns forward as far as the
+    // registers allow; with all of them ahead of the arithmetic 3 and 4 columns spill)
+    V4 ov = comb ? p.outv : p.res;
+    F32Buf ib = comb ? p.inj : F32Buf(uint64_t(p.res));
+    vec4 gg[8], xr[NCOL][8];
+    float ssw[NCOL];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) gg[j] = p.gamma.v[8u * t + j];
+    [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+        float il = ib.v[comb ? 4u * col + s : 0u];
+        vec4 rr[8], oo[8];
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint k4 = 8u * t + j;
+            rr[j] = p.res.v[2048u * col + k4];
+            oo[j] = ov.v[comb ? 512u * col + (k4 & 511u) : k4];
+        }
+        float g = comb ? 2.0 * (1.0 / (1.0 + exp(-il))) : 0.0;
+        float ss = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            vec4 r = rr[j];
+            vec4 rc = r + oo[j] * g;
+            r = comb ? rc : r;
+            ss += dot(r, r);
+            xr[col][j] = r * gg[j];
+        }
+        ssw[col] = subgroupAdd(ss);
+    }
+    // 4. the dots of all rows; after the xor shuffles every lane of a wave holds the wave's sum
+    float v[RPG][NCOL];
+    [[unroll]] for (uint i = 0u; i < RPG; i++) {
+        float d = unpackHalf2x16(odd ? (q[i][0] >> 16) : q[i][0]).x;
+        float sm[NCOL];
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            int qw = int(odd ? q[i][j + 1u] : ((q[i][j] >> 16) | (q[i][j + 1u] << 16)));
+            vec4 wv = vec4(float(bitfieldExtract(qw, 0, 8)), float(bitfieldExtract(qw, 8, 8)),
+                           float(bitfieldExtract(qw, 16, 8)), float(bitfieldExtract(qw, 24, 8)));
+            [[unroll]] for (uint col = 0u; col < NCOL; col++) sm[col] += dot(wv, xr[col][j]);
+        }
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+            float a = d * sm[col];
+            for (uint o = 16u; o > 0u; o >>= 1u) a = ordered_sum(a, subgroupShuffleXor(a, o));
+            v[i][col] = a;
+        }
+    }
+    if ((t & 31u) == 0u) {
+        [[unroll]] for (uint col = 0u; col < NCOL; col++) {
+            red[col * 8u + wave] = ssw[col];
+            [[unroll]] for (uint i = 0u; i < RPG; i++) pw[(col * RPG + i) * 8u + wave] = v[i][col];
+        }
+    }
+    barrier();
+    // one lane per (column, row of the group); at least 4 per column for the scales
+    if (t < NCOL * EPI) {
+        uint col = t / EPI, i = t % EPI, fb = col * 264u;
+        vec4 sc;
+        [[unroll]] for (uint q = 0u; q < 4u; q++)
+            sc[q] = 1.0 / sqrt((red[col * 8u + 2u * q] + red[col * 8u + 2u * q + 1u]) / 2048.0 + p.eps);
+        if (i < RPG && i < nr) {
+            uint o = (col * RPG + i) * 8u, row = r0 + i;
+            float li = 0.0;
+            [[unroll]] for (uint q = 0u; q < 4u; q++) li += sc[q] * (pw[o + 2u * q] + pw[o + 2u * q + 1u]);
+            float v = li * 0.25;
+            p.fin.v[fb + row] = row < 256u ? v / (1.0 + exp(-v)) : v;
+        }
+        if (gl_WorkGroupID.x == 0u && i < 4u) p.fin.v[fb + 260u + i] = sc[i];
+    }
+}

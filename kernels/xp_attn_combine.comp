@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// First form (TODO K4: `ATTN_XP=1`): kept to check the new kernel bit for bit and to time against it.
+// Merges the per-chunk partials of attn_sparse and applies the output gate:
+//   o[h] = (Σ_c e^(m_c − M) acc_c) / (Σ_c e^(m_c − M) l_c) · sigmoid(gate[h])
+// 16 workgroups (heads) × 256 threads (dims).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf part;   // f32 [16][n_chunks][258]
+    F32Buf qf;     // f32[8192] q | gate interleaved per head (gate of head h at 512h + 256)
+    F32Buf o;      // out f32[16 × 256]
+    uint nch;
+    uint pad;
+} p;
+void main() {
+    // verify window: grid y = column; part [col][16][nch][258], qf [col][8192], o [col][4096]
+    uint h = gl_WorkGroupID.x, col = gl_WorkGroupID.y, i = gl_LocalInvocationIndex;
+    uint hc = col * 16u + h;
+    float mx = -1.0 / 0.0;
+    for (uint c = 0u; c < p.nch; c++) mx = max(mx, p.part.v[(hc * p.nch + c) * 258u]);
+    float sl = 0.0, sa = 0.0;
+    for (uint c = 0u; c < p.nch; c++) {
+        uint b = (hc * p.nch + c) * 258u;
+        float m = p.part.v[b];
+        if (m == -1.0 / 0.0) continue;
+        float e = exp(m - mx);
+        sl += e * p.part.v[b + 1u];
+        sa += e * p.part.v[b + 2u + i];
+    }
+    float g = p.qf.v[8192u * col + 512u * h + 256u + i];
+    p.o.v[4096u * col + 256u * h + i] = sa / sl * (1.0 / (1.0 + exp(-g)));
+}

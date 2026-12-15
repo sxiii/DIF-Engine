@@ -1,0 +1,15 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// mixed[i] = (1/4) * sum_s xn[i + 2048 s] * sigmoid(g[i + 2048 s]),  i < 2048 (8 workgroups).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { F32Buf xn; F32Buf g; F32Buf mixed; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float acc = 0.0;
+    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+        uint k = i + 2048u * s;
+        acc += p.xn.v[k] * (1.0 / (1.0 + exp(-p.g.v[k])));
+    }
+    p.mixed.v[i] = acc / 4.0;
+}

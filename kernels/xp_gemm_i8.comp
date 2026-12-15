@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Experiment (TODO N3, step 1): the raw rate of an s8 × s8 → i32 cooperative-matrix product on this
+// driver, in the loop of gemm_f16.comp (4 × 4 tiles of 16 per wave, both operands read as one stream).
+// C[n][m] = Σ_k A[m][k] · B[n][k], exact in i32.
+//   A = int8 tiles [row tile of 64][k / 16][row in tile][16], B the same over tokens; C i32 token-major.
+// Grid: x = token wave tiles / (WG / 32), y = row wave tiles. M and N are multiples of 64.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint WG = 256;
+layout(constant_id = 1) const uint TM = 4;
+layout(constant_id = 2) const uint TN = 4;
+
+layout(push_constant, scalar) uniform P {
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+    uint M;
+    uint N;
+    uint K;
+    uint c_stride;
+} p;
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer A8 { int8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer C32 { int v[]; };
+
+void main() {
+    uint wave = gl_LocalInvocationIndex / 32u;
+    uint mt = gl_WorkGroupID.y, nt = gl_WorkGroupID.x * (WG / 32u) + wave;
+    uint m0 = mt * 16u * TM, n0 = nt * 16u * TN;
+    if (m0 >= p.M || n0 >= p.N) return;
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[TM * TN];
+    [[unroll]] for (uint i = 0u; i < TM * TN; i++)
+        acc[i] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    A8 A = A8(p.a), B = A8(p.b);
+    uint kg = p.K / 16u;
+    uint ao = (m0 / 64u) * kg * 1024u + ((m0 % 64u) / 16u) * 256u;
+    uint bo = (n0 / 64u) * kg * 1024u + ((n0 % 64u) / 16u) * 256u;
+    for (uint k = 0u; k < kg; k++) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> am[TM];
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bm[TN];
+        [[unroll]] for (uint i = 0u; i < TM; i++)
+            coopMatLoad(am[i], A.v, ao + k * 1024u + 256u * i, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0u; j < TN; j++)
+            coopMatLoad(bm[j], B.v, bo + k * 1024u + 256u * j, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint i = 0u; i < TM; i++)
+            [[unroll]] for (uint j = 0u; j < TN; j++)
+                acc[i * TN + j] = coopMatMulAdd(am[i], bm[j], acc[i * TN + j]);
+    }
+    C32 C = C32(p.c);
+    [[unroll]] for (uint i = 0u; i < TM; i++)
+        [[unroll]] for (uint j = 0u; j < TN; j++)
+            coopMatStore(acc[i * TN + j], C.v, (n0 + 16u * j) * p.c_stride + m0 + 16u * i, p.c_stride,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+}

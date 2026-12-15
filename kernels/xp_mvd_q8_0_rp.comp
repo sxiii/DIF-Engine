@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Experiment (TODO K7, 2026-12-08): mvd_q8_0.comp on a repacked matrix — the quants of a row as one
+// aligned plane (i8[4096], `w`, row_bytes 4096) and its 128 block scales apart (f16[128], `ws`) — to
+// measure what the 34-byte block layout costs: the native kernel loads 9 words per block and shifts
+// every other block by 16 bits. Same arithmetic in the same order, so the same bits. Used by
+// `--test matvec mvd_q8_0_repack` only.
+#define Q8_RP 1
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+layout(constant_id = 0) const uint NCOL = 1u;
+layout(local_size_x_id = 1) in;
+layout(constant_id = 1) const uint WG = 256u;
+layout(push_constant, scalar) uniform P {
+    uint64_t w;        // address of row 0
+    uint64_t x;        // f32[K], 16-byte aligned
+    uint64_t y;        // f32[rows]
+    uint row_bytes;
+    uint units;        // unused
+    uint rows;
+    uint x_div;        // unused
+    uint64_t ws;       // f16[rows][128] block scales (the skeleton's `ids`)
+    uint64_t w_stride; // unused
+    uint x_stride;     // unused
+    uint y_stride;     // unused
+    uint x_col;        // floats between column inputs
+    uint y_col;        // floats between column outputs
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+#include "rows_q8_0.glsl"
+void main() {
+    uint bk = gl_LocalInvocationIndex & 127u;
+    [[unroll]] for (uint c = 0u; c < NCOL; c++)
+        [[unroll]] for (uint g = 0u; g < 8u; g++)
+            xr[c][g] = XV4(p.x + uint64_t(4u * c * p.x_col)).v[8u * bk + g];
+    rows_walk();
+}

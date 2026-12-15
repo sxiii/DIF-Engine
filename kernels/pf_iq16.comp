@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Indexer queries of a chunk as f16 operand tiles for `pf_attn_score.comp` (TODO F6), in place: the 2,048
+// floats of 4 columns (f32 [col][4 heads][128]) become, in the same 8 KB,
+//   hi  f16 [k-step 0..8][query row = 4 · (col % 4) + head][16]      (2,048 f16)
+//   lo  f16, the same layout                                          (2,048 f16; SPLIT = 1 only)
+// SPLIT = 0: hi = f16(q), rounded to nearest. SPLIT = 1: hi + lo / 4096 carries about 22 bits of q
+// (inc/f16split.glsl). Grid: x = tiles of 4 columns. A workgroup owns its tile: it reads all of it into
+// shared memory before the first store.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPLIT = 0;
+layout(push_constant, scalar) uniform P {
+    uint64_t iq;   // f32 [col][512] in, the tiles out
+} p;
+shared float qs[2048];
+void main() {
+    uint base = gl_WorkGroupID.x * 2048u;
+    uint L = gl_LocalInvocationIndex;
+    F32Buf src = F32Buf(p.iq);
+    [[unroll]] for (uint i = 0u; i < 8u; i++) qs[L * 8u + i] = src.v[base + L * 8u + i];
+    barrier();
+    U32Buf dst = U32Buf(p.iq);
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        uint o = L * 8u + 2u * j;                       // f16 index in the tile, even
+        uint k = o >> 8, r = (o >> 4) & 15u, d = o & 15u;
+        uint s = r * 128u + k * 16u + d;
+        vec2 v = vec2(qs[s], qs[s + 1u]);
+        if (SPLIT != 0u) {
+            vec2 hs = split_hi(v);
+            dst.v[base + L * 4u + j] = h2(hs);
+            dst.v[base + 1024u + L * 4u + j] = lo2(v, hs);
+        } else {
+            dst.v[base + L * 4u + j] = h2(v);
+        }
+    }
+}

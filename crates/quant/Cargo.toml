@@ -1,0 +1,16 @@
+[package]
+name = "quant"
+description = "Dequantisers for the ggml types used by Qwen4-35B-A3B UD-IQ4_XS (bit-exact with ggml's reference code)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gguf = { path = "../gguf" }
+
+[dev-dependencies]
+libloading = "0.8"
+
+[lints]
+workspace = true

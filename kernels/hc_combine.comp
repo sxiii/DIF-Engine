@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// res[i + 2048 s] += out[i] * 2 sigmoid(inj[s]),  8192 threads (32 workgroups).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { F32Buf res; F32Buf outv; F32Buf inj; } p;
+void main() {
+    uint k = gl_GlobalInvocationID.x, s = k >> 11;
+    float g = 2.0 * (1.0 / (1.0 + exp(-p.inj.v[s])));
+    p.res.v[k] += p.outv.v[k & 2047u] * g;
+}

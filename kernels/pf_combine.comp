@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill combine: res[t][s][i] += outv[t][i] · 2 sigmoid(inj[t][s]). Grid (32, T).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { F32Buf res; F32Buf outv; F32Buf inj; } p;
+void main() {
+    uint k = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, s = k >> 11;
+    float g = 2.0 * (1.0 / (1.0 + exp(-p.inj.v[4u * t + s])));
+    p.res.v[8192u * t + k] += p.outv.v[2048u * t + (k & 2047u)] * g;
+}

@@ -1,0 +1,283 @@
+//! dif-run-gpu: Dream-Coder diffusion generation on the GPU engine.
+//!
+//! Mirrors dif-run (CPU reference): same CLI, same sampling, same shifted-logit semantics.
+//! `DIF_PARITY=1` runs a single forward and prints the top logits at the first masked
+//! position (compare with `DIF_REF_DUMP` of dif-run).
+
+use std::time::Instant;
+
+#[allow(clippy::needless_range_loop)]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut model = None;
+    let mut prompt = None;
+    let mut chat = false;
+    let mut params = dif::Params::default();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model = Some(args[i].clone());
+            }
+            "-p" | "--prompt" => {
+                i += 1;
+                prompt = Some(args[i].clone());
+            }
+            "--chat" => chat = true,
+            "--steps" => {
+                i += 1;
+                params.steps = args[i].parse().unwrap();
+            }
+            "--eps" => {
+                i += 1;
+                params.eps = args[i].parse().unwrap();
+            }
+            "--temp" => {
+                i += 1;
+                params.temp = args[i].parse().unwrap();
+            }
+            "--top-k" => {
+                i += 1;
+                params.top_k = args[i].parse().unwrap();
+            }
+            "--top-p" => {
+                i += 1;
+                params.top_p = args[i].parse().unwrap();
+            }
+            "--seed" => {
+                i += 1;
+                params.seed = args[i].parse().unwrap();
+            }
+            "--max-len" => {
+                i += 1;
+                params.max_len = args[i].parse().unwrap();
+            }
+            other => panic!("unknown arg {other}"),
+        }
+        i += 1;
+    }
+    let model = model.expect("--model required");
+    let text = match prompt {
+        Some(p) => p,
+        None => {
+            let mut s = String::new();
+            use std::io::Read;
+            std::io::stdin().read_to_string(&mut s).unwrap();
+            s
+        }
+    };
+    let text = if chat {
+        format!("<|user|>\n{text}<|assistant|>\n")
+    } else {
+        text
+    };
+
+    let m = gguf::Model::open(&model).expect("open model");
+    let tok = tokenizer::Tokenizer::from_gguf(&m).expect("tokenizer");
+    let prompt_ids = tok.encode(&text, true);
+    eprintln!("prompt: {} tokens", prompt_ids.len());
+
+    let gpu = gpu::Gpu::new().expect("gpu");
+    eprintln!("gpu: {}", gpu.name);
+    let t0 = Instant::now();
+    let eng = engine::Engine::new(&gpu, &model, params.max_len).expect("engine");
+    eprintln!(
+        "engine ready in {:.1}s (n={}, padded {})",
+        t0.elapsed().as_secs_f64(),
+        eng.n,
+        eng.n_pad
+    );
+
+    let cfg = eng.cfg.clone();
+    let vocab = cfg.vocab;
+    let mask = cfg.mask_token;
+    let n = params.max_len.min(cfg.max_pos);
+    assert!(prompt_ids.len() < n, "prompt longer than max-len");
+
+    // sequence: prompt + masks
+    let mut seq: Vec<u32> = prompt_ids.clone();
+    seq.resize(n, mask);
+
+    if std::env::var("DIF_TIME_PHASES").is_ok() {
+        // per-phase GPU time (embed / each layer / final+logits), separate command buffers
+        for i in 0..3 {
+            let ph = eng.forward_phases(&seq).expect("forward_phases");
+            if i == 2 {
+                let total: f64 = ph.iter().map(|(_, ms)| *ms).sum();
+                let attn: Vec<f64> = ph.iter().filter(|(n, _)| n.starts_with("attn")).map(|(_, ms)| *ms).collect();
+                let ffn: Vec<f64> = ph.iter().filter(|(n, _)| n.starts_with("ffn")).map(|(_, ms)| *ms).collect();
+                let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+                println!(
+                    "embed {:5.1} ms | attn avg {:6.2} (first {:6.2} last {:6.2}) | ffn avg {:6.2} (first {:6.2} last {:6.2}) | final {:5.1} ms | sum {:6.1} ms",
+                    ph[0].1,
+                    avg(&attn), attn[0], attn[attn.len() - 1],
+                    avg(&ffn), ffn[0], ffn[ffn.len() - 1],
+                    ph[ph.len() - 1].1,
+                    total
+                );
+            }
+        }
+        return;
+    }
+
+    if std::env::var("DIF_TIME").is_ok() {
+        // steady-state forward timing: wall vs GPU fence-wait, no sampling
+        for i in 0..5 {
+            let t0 = Instant::now();
+            let c0 = gpu.clock();
+            eng.forward(&seq).expect("forward");
+            let c1 = gpu.clock();
+            println!(
+                "forward {i}: wall {:8.1} ms | gpu wait {:8.1} ms",
+                t0.elapsed().as_secs_f64() * 1e3,
+                (c1.wait_s - c0.wait_s) * 1e3
+            );
+        }
+        return;
+    }
+
+    let parity = std::env::var("DIF_PARITY").is_ok();
+    let debug = std::env::var("DIF_ENG_DEBUG").is_ok();
+    let mut rng = dif::Rng::new(params.seed);
+    let mut probs = vec![0f32; vocab];
+
+    if debug {
+        // instrumented forward: per-stage NaN/L2/max report + per-kernel GPU timings
+        let mut eng = eng;
+        eng.record_debug().expect("record_debug");
+        let timings = eng.debug_run(&seq).expect("debug_run");
+        eng.debug_report();
+        if let Some(t) = timings {
+            println!("--- per-kernel GPU times (one forward) ---");
+            let mut rows = t.by_label();
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (label, ms, n) in rows {
+                println!("{label:>12}: {ms:9.3} ms x{n}");
+            }
+        }
+        return;
+    }
+
+    if parity {
+        eng.forward(&seq).expect("forward");
+        // first masked position, shifted logits (pos predicts from pos-1; pos 0 from itself)
+        let pos = prompt_ids.len();
+        let row = eng.logits(if pos > 0 { pos - 1 } else { 0 });
+        let mut top: Vec<(usize, f32)> = row
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i, v))
+            .collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let norm: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        println!("first_masked_pos: {pos}");
+        println!("logit_norm: {norm:.4}");
+        for &(id, l) in top.iter().take(8) {
+            println!("  top {id:>6} {l:>8.4} {:?}", tok.decode(&[id as u32]));
+        }
+        return;
+    }
+
+    let mut remaining = n - prompt_ids.len();
+    let mut mask_pos: Vec<usize> = (prompt_ids.len()..n).collect();
+    let mut forwards = 0usize;
+    // DIF_FILL=B: force at least B tokens per forward (fewer forwards = more tok/s,
+    // quality trade-off: positions are still filled highest-confidence-first).
+    let fill_min: usize = std::env::var("DIF_FILL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let t1 = Instant::now();
+    let mut ms = Vec::new();
+    let mut gw = Vec::new();
+    // greedy path: the final logits GEMM runs only on the rows the sampler reads
+    // (shifted src rows of masked positions), gathered via the engine's compact path.
+    let greedy = params.temp <= 0.0;
+    for step in 0..params.steps {
+        let count = dif::transfer_count(step, params.steps, remaining, params.eps)
+            .max(fill_min.min(remaining));
+        if count == 0 {
+            continue; // lossless: nothing changes this step
+        }
+        // shifted sources: pos predicts from pos-1 (pos 0 from itself)
+        let srcs: Vec<u32> = if greedy {
+            mask_pos.iter().map(|&p| (p.max(1) - 1) as u32).collect()
+        } else {
+            Vec::new()
+        };
+        // The engine only takes the compact path when the rounded bucket is BELOW n_pad;
+        // otherwise the full forward ran and argmax rows are the original positions.
+        let compact = greedy && srcs.len().next_multiple_of(64) < eng.n_pad;
+        let f0 = Instant::now();
+        let c0 = gpu.clock();
+        if compact {
+            eng.forward_masked(&seq, &srcs).expect("forward");
+        } else {
+            eng.forward(&seq).expect("forward");
+        }
+        let c1 = gpu.clock();
+        // forward-only timing: wall and the GPU fence-wait, sampling excluded
+        ms.push(f0.elapsed().as_secs_f64() * 1000.0);
+        gw.push((c1.wait_s - c0.wait_s) * 1000.0);
+        forwards += 1;
+        // sample every masked position from shifted logits
+        // greedy: one GPU argmax over the compact rows (logits never leave VRAM);
+        // conf = raw logit as a monotone confidence proxy (fill order may differ
+        // from the softmax path's prob-based order; top-1 per position is identical).
+        let am = if greedy {
+            Some(eng.argmax().expect("argmax"))
+        } else {
+            None
+        };
+        let mut cands: Vec<(f32, usize, u32)> = Vec::with_capacity(mask_pos.len());
+        for (ci, &pos) in mask_pos.iter().enumerate() {
+            let src = if pos > 0 { pos - 1 } else { 0 };
+            if let Some(am) = &am {
+                // compact: row ci of the argmax output IS mask_pos[ci]'s prediction;
+                // full forward: the row is the shifted source itself.
+                let (conf, t) = if compact { am[ci] } else { am[src] };
+                cands.push((conf, ci, t));
+            } else {
+                let row = eng.logits(src);
+                dif::softmax_topk(&row, params.top_k, &mut probs);
+                dif::top_p_filter(&mut probs, params.top_p);
+                let (t, conf) = dif::sample(&mut probs, params.temp, &mut rng);
+                cands.push((conf, ci, t as u32));
+            }
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let take = cands.into_iter().take(count).collect::<Vec<_>>();
+        // fill highest-confidence first; filled positions leave the mask set
+        let mut filled = std::collections::HashSet::new();
+        for c in &take {
+            seq[mask_pos[c.1]] = c.2;
+            filled.insert(c.1);
+        }
+        mask_pos = mask_pos
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !filled.contains(&i))
+            .map(|(_, p)| p)
+            .collect();
+        remaining -= count;
+    }
+    let secs = t1.elapsed().as_secs_f64();
+    let out: Vec<u32> = seq[prompt_ids.len()..].to_vec();
+    let text = String::from_utf8_lossy(&tok.decode(&out)).to_string();
+    println!("{text}");
+    let mean = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
+    let mean_gw = gw.iter().sum::<f64>() / gw.len().max(1) as f64;
+    let sample_ms = (t1.elapsed().as_secs_f64() * 1e3 - ms.iter().sum::<f64>()) / ms.len().max(1) as f64;
+    eprintln!(
+        "stats: {} tokens in {:.2}s -> {:.1} tok/s | {} forwards (of {} steps)",
+        out.len(),
+        secs,
+        out.len() as f64 / secs,
+        forwards,
+        params.steps
+    );
+    eprintln!(
+        "per step: forward wall {mean:.1} ms (gpu {mean_gw:.1} ms) | sampling ~{sample_ms:.1} ms"
+    );
+}

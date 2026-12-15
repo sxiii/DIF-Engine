@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill sparse attention on the WMMA path with two queries per tile, for the Q8_0 K/V cache (TODO D2).
+// Stage 2 after `pf_pair_union`. The idea — columns 2i and 2i + 1 in the 16 rows of one product, over the
+// union of the cells both read — is the Strata-7900XTX fork's `STRATA_PA_PAIR` (MIT; research/04 §B14).
+// The form is `pf_attn_q8.comp`'s: a workgroup per chunk of cells, partials (m, l, acc[256]) per
+// (column, q head, chunk) in the layout `attn_combine` merges.
+//
+// Workgroup (chunk c of 128 union cells = 32 records, 2 · pair + kv head j). Against pf_attn_q8:
+//   - the 16 rows of the float operand are the 8 q heads of column A and the 8 of column B, each rounded
+//     to f16 once (pf_attn_q8: one column, hi | lo parts);
+//   - a cell enters the products as f16(d · q), the value an F16 cache would hold, instead of its integers
+//     with the scales applied to per-block partial sums in f32. That removes the 32 KB of partials: the
+//     score of a (cell, row) is one accumulator element;
+//   - a cell that only one column reads is in the products of both; the other column's score is −∞.
+// A number-format change (queries, cells and weights in f16, sums in f32): close to attn_sparse, not
+// equal. Prefill only (its quality gate is off since 2026-12-09; `prefill_attn_pair` records the distance).
+//   scores  s[cell][row] = scale · Σ_dim k16[cell][dim] · q16[dim][row]        phase 1, wave = cell tile
+//   m[row] = max s over the row's cells, e = exp(s − m), l = Σ e                phase 2, wave = 2 rows
+//   acc[row][dim] = Σ_cell (1024 e)[row][cell] · v16[cell][dim] / 1024          phase 3, wave = 32 dims
+// 8 waves, 25 KB of shared memory.
+#include "pf_attn_tiles.glsl"

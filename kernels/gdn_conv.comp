@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// GDN causal conv (kernel 4) + SiLU + L2 norm of q and k, one token.
+// 64 workgroups × 128 threads, one thread per channel of the 8192 conv channels (q 0..2048, k 2048..4096,
+// v 4096..8192); a workgroup covers one 128-channel head, so q/k heads are normalised in-group.
+//   y   = w[4c] h0 + w[4c+1] h1 + w[4c+2] h2 + w[4c+3] x      (h = conv window, oldest first)
+//   win = [h1, h2, x];  u = silu(y);  q, k: u / sqrt(sum u^2 + eps) (= rms_norm(u, eps/128) / sqrt(128))
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf qkv;   // f32[8192] projection output (first 8192 entries of the qkvz buffer)
+    F32Buf w;     // f32[4 × 8192], w[k + 4 c]
+    F32Buf win;   // f32[3 × 8192] conv window, time-major, oldest first (updated in place)
+    F32Buf outv;  // f32[8192] q (normed) | k (normed) | v
+    float eps;
+    uint pad;
+} p;
+shared float part[4];
+#include "ordered_sum.glsl"
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    float h0 = p.win.v[c], h1 = p.win.v[8192u + c], h2 = p.win.v[16384u + c], x = p.qkv.v[c];
+    float y = 0.0;
+    y += p.w.v[4u * c] * h0;
+    y += p.w.v[4u * c + 1u] * h1;
+    y += p.w.v[4u * c + 2u] * h2;
+    y += p.w.v[4u * c + 3u] * x;
+    p.win.v[c] = h1;
+    p.win.v[8192u + c] = h2;
+    p.win.v[16384u + c] = x;
+    float u = y / (1.0 + exp(-y));
+    if (gl_WorkGroupID.x < 32u) { // uniform per workgroup
+        float ss = subgroupAdd(u * u);
+        if (subgroupElect()) part[gl_SubgroupID] = ss;
+        barrier();
+        float tot = ordered_sum(part[0], part[1], part[2], part[3]);
+        u *= 1.0 / sqrt(tot / 128.0 + p.eps / 128.0) / sqrt(128.0);
+    }
+    p.outv.v[c] = u;
+}

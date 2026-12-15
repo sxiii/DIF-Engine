@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill mixer, part 1 (TODO 7.1): [combine] + stream RMS norm for a chunk. Grid (4 streams, T tokens),
+// 256 threads × 8 elements:
+//   r = res[t][s] + (outv != 0 ? outv[t] · 2 sigmoid(inj[t][s]) : 0);  res_out[t][s] = r
+//   scale[t][s] = 1 / sqrt(mean r² + eps);  xn[t][s] = f16(r · scale · gamma[s])   (tiles, K = 8192)
+#include "common.glsl"
+#include "pf.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf res;      // f32[T][8192]
+    F32Buf outv;     // f32[T][2048] or 0
+    F32Buf inj;      // f32[T][4]
+    F32Buf gamma;    // f32[8192]
+    F32Buf res_out;  // f32[T][8192]
+    uint64_t xn;     // f16 tiles, K = 8192
+    F32Buf scale;    // f32[T][4]
+    F32Buf xn32;     // debug: f32[T][8192] copy of xn before the rounding, or 0
+    uint64_t xn_lo;  // lo parts of xn, or 0
+    float eps;
+    uint pad;
+} p;
+shared float part[8];
+void main() {
+    uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, j = gl_LocalInvocationIndex;
+    bool comb = uint64_t(p.outv) != 0ul;
+    float g = comb ? 2.0 * (1.0 / (1.0 + exp(-p.inj.v[4u * t + s]))) : 0.0;
+    float r[8];
+    float ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint e = j + 256u * i;
+        float v = p.res.v[8192u * t + 2048u * s + e];
+        if (comb) v += p.outv.v[2048u * t + e] * g;
+        r[i] = v;
+        ss += v * v;
+    }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) part[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < 8u; i++) tot += part[i];
+    float sc = 1.0 / sqrt(tot / 2048.0 + p.eps);
+    if (j == 0u) p.scale.v[4u * t + s] = sc;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint k = 2048u * s + j + 256u * i;
+        p.res_out.v[8192u * t + k] = r[i];
+        float x = r[i] * sc * p.gamma.v[k];
+        put16(p.xn, p.xn_lo, tile16(t, k, 512u), x);
+        if (uint64_t(p.xn32) != 0ul) p.xn32.v[8192u * t + k] = x;
+    }
+}

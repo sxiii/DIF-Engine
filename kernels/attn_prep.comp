@@ -1,0 +1,152 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Attention, per token, after the five projections: RMS norms, RoPE, KV append and the indexer's key path.
+// 23 workgroups × 256 threads:
+//   0..15  q head h:   q[h] = rope(rms_norm(qf[512h .. +256]) · q_norm)
+//   16..17 kv head j:  K[pos][j] = f16(rope(rms_norm(kf[256j ..]) · k_norm)),  V[pos][j] = f16(vf[256j ..])
+//   18..21 indexer q:  iq[hh] = rope(rms_norm(iqf[128hh ..]) · iq_norm)
+//   22     indexer k:  ring[pos % 8] = f16(ikf); when pos closes a 4-token block b, pooled[b] =
+//                      f16(rope_{4b}(rms_norm(mean of the block's 4 raw keys) · ik_norm))  (4b = its first cell)
+// The position comes from the step buffer (word 0), so the recorded commands replay for every token.
+// Verify window (TODO 6.3): grid y = column c at position pos + c; qf [8192], kf / vf / iqf [512], ikf [128],
+// q [4096] and iq [512] hold the columns back to back. All columns append to the cache before anything is
+// scored; a column only ever reads cells and blocks up to its own position. The indexer key path (group 22)
+// handles every column in the y = 0 workgroup, in order: raw key to the ring, then the pooled key if the
+// column closes a block (a block may span columns). Any number of columns (prefill chunks, TODO 7.1).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;    // u32[0] = position of this token
+    F32Buf qf;      // f32[8192] q | gate interleaved per head
+    F32Buf kf;      // f32[512]
+    F32Buf vf;      // f32[512]
+    F32Buf ikf;     // f32[128] indexer raw key
+    F32Buf iqf;     // f32[512] indexer queries
+    F32Buf qn;      // f32[256]
+    F32Buf kn;      // f32[256]
+    F32Buf iqn;     // f32[128]
+    F32Buf ikn;     // f32[128]
+    F32Buf q;       // out f32[16 × 256]
+    F32Buf iq;      // out f32[4 × 128]
+    F16Buf kc;      // f16 [cell][2][256]
+    F16Buf vc;      // f16 [cell][2][256]
+    F16Buf ring;    // f16 [8][128] raw indexer keys of the last 8 positions
+    F16Buf pooled;  // f16 [block][128]
+    float eps;
+    float rope_scale;
+    U32Buf mpos;    // MROPE: u32 [cell][4] = (t, y, x, -) of every cell of the sequence
+} p;
+#include "rope.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// 0: K/V cache in F16 [cell][2][256]; 1: Q8_0 [cell][2]{f16 d[8]; i8 q[256]} (TODO A8)
+layout(constant_id = 0) const uint KVQ8 = 0;
+// Tiered cache (TODO T2): 0 = cell pos at kc / vc; otherwise kc / vc are rings of HOT cells (pos % HOT).
+layout(constant_id = 1) const uint HOT = 0;
+// Sequences with images (TODO V6): 1 = the RoPE position of a cell is its (t, y, x) in p.mpos instead of
+// the cell index (which stays what the caches, the ring and the blocks count in). 0 = text: this kernel as
+// it was.
+layout(constant_id = 2) const uint MROPE = 0;
+void rope_at(uint cell) {
+    if (MROPE != 0u) rope_table3(uvec3(p.mpos.v[4u * cell], p.mpos.v[4u * cell + 1u], p.mpos.v[4u * cell + 2u]), p.rope_scale);
+    else rope_table(cell, p.rope_scale);
+}
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer Q8S { uint16_t v[]; };
+void put_q8(uint64_t cell, uint i, float x) {
+    float amax = subgroupMax(abs(x));
+    float d = amax / 127.0;
+    float id = d != 0.0 ? 1.0 / d : 0.0;
+    float x0 = x * id;
+    int q = int(sign(x0) * floor(abs(x0) + 0.5));
+    U8Buf(cell + 16ul).v[i] = uint8_t(q & 255);
+    if (subgroupElect()) Q8S(cell).v[i >> 5] = uint16_t(packFloat2x16(f16vec2(d, 0.0)) & 0xFFFFu);
+}
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) volatile buffer F16Vol { float16_t v[]; };
+
+shared float red[8];
+shared float xs[256];
+
+float group_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0u; i < 8u; i++) s += red[i];
+    barrier();
+    return s;
+}
+
+// rms_norm(x) · gamma over n values (threads i >= n pass x = 0 and get garbage back), then RoPE.
+float norm_rope(float x, float gamma, uint n, uint i) {
+    float ss = group_sum(x * x);
+    float y = x * (1.0 / sqrt(ss / float(n) + p.eps)) * gamma;
+    xs[i] = y;
+    barrier();
+    float r = y;
+    if (i < 32u) r = y * rope_c[i] - xs[i + 32u] * rope_s[i];
+    else if (i < 64u) r = xs[i - 32u] * rope_s[i - 32u] + y * rope_c[i - 32u];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint g = gl_WorkGroupID.x, col = gl_WorkGroupID.y;
+    uint i = gl_LocalInvocationIndex;
+    uint pos0 = p.step.v[0];
+    uint pos = pos0 + col;
+    if (g < 16u) {
+        rope_at(pos);
+        float y = norm_rope(p.qf.v[8192u * col + 512u * g + i], p.qn.v[i], 256u, i);
+        p.q.v[4096u * col + 256u * g + i] = y;
+    } else if (g < 18u) {
+        uint j = g - 16u;
+        rope_at(pos);
+        float y = norm_rope(p.kf.v[512u * col + 256u * j + i], p.kn.v[i], 256u, i);
+        float v = p.vf.v[512u * col + 256u * j + i];
+        uint wp = HOT != 0u ? pos % HOT : pos;
+        if (KVQ8 == 0u) {
+            uint o = (wp * 2u + j) * 256u + i;
+            p.kc.v[o] = float16_t(y);
+            p.vc.v[o] = float16_t(v);
+        } else {
+            // Q8_0 (ggml's quantize_row_q8_0, one block of 32 values = one wave): d = amax / 127,
+            // q = roundf(x / d), d stored as f16. Cell layout per kv head: f16 d[8] | i8 q[256] (272 B).
+            uint64_t cell = uint64_t(wp * 2u + j) * 272ul;
+            put_q8(uint64_t(p.kc) + cell, i, y);
+            put_q8(uint64_t(p.vc) + cell, i, v);
+        }
+    } else if (g < 22u) {
+        uint hh = g - 18u;
+        rope_at(pos);
+        float x = i < 128u ? p.iqf.v[512u * col + 128u * hh + i] : 0.0;
+        float gm = i < 128u ? p.iqn.v[i] : 0.0;
+        float y = norm_rope(x, gm, 128u, i);
+        if (i < 128u) p.iq.v[512u * col + 128u * hh + i] = y;
+    } else {
+        if (col != 0u) return;
+        uint nc = gl_NumWorkGroups.y;
+        // Column by column: the raw key goes to the ring, then a column that closes a block pools it (so any
+        // number of columns works with the 8-entry ring; a block may span columns or steps).
+        // All four keys of the block are read back from the ring through a volatile reference: using the
+        // converted value directly let the compiler fold f32 -> f16 -> f32 into a no-op (even with `precise`),
+        // and the mean of 4 nearly cancelling keys amplified that to ~1e-3 after the norm (measured in the
+        // attn test). Each thread reads only entries it wrote itself (this dispatch or earlier steps).
+        F16Vol rv = F16Vol(uint64_t(p.ring));
+        for (uint c = 0u; c < nc; c++) {
+            uint pc = pos0 + c;
+            if (i < 128u) p.ring.v[(pc & 7u) * 128u + i] = float16_t(p.ikf.v[128u * c + i]);
+            if (((pc + 1u) & 3u) != 0u) continue;
+            memoryBarrierBuffer();
+            uint b = (pc + 1u) / 4u - 1u;
+            float m = 0.0;
+            if (i < 128u) {
+                for (uint r = 0u; r < 4u; r++) m += float(rv.v[((pc - 3u + r) & 7u) * 128u + i]);
+                m /= 4.0;
+            }
+            rope_at(4u * b);
+            float gm = i < 128u ? p.ikn.v[i] : 0.0;
+            float y = norm_rope(m, gm, 128u, i);
+            if (i < 128u) p.pooled.v[b * 128u + i] = float16_t(y);
+        }
+    }
+}

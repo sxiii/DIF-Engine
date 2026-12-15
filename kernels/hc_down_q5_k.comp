@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Fused HC mixer part A, Q5_K down(+inject) weights (inc/hc_down.glsl).
+#include "common.glsl"
+#include "hc_down.glsl"
+#include "unit_q5_k.glsl"

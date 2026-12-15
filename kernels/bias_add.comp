@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// c[i] += b[i % rows] over total = n*rows elements.
+// Optional f16 twin: when f16out != 0, also writes float16_t(c[i]+b[i%rows]) to d16
+// (used for v — attention reads V as f16 to halve its K/V traffic).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf c;
+    F32Buf b;
+    F16Buf d16; // 0 when unused
+    uint total;
+    uint rows;
+    uint f16out;
+    uint pad1;
+    uint pad2;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.total) return;
+    float val = p.c.v[i] + p.b.v[i % p.rows];
+    p.c.v[i] = val;
+    if (p.f16out != 0u) p.d16.v[i] = float16_t(val);
+}

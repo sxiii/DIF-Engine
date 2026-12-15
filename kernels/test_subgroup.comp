@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// out[group] = sum of in[] over one workgroup of 256 using subgroup adds; also records the subgroup size.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { U32Buf src; U32Buf dst; U32Buf sgsize; } p;
+shared uint part[8];
+void main() {
+    uint v = p.src.v[gl_GlobalInvocationID.x];
+    uint s = subgroupAdd(v);
+    if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        uint t = 0;
+        for (uint i = 0; i < gl_NumSubgroups; i++) t += part[i];
+        p.dst.v[gl_WorkGroupID.x] = t;
+        if (gl_WorkGroupID.x == 0) p.sgsize.v[0] = gl_SubgroupSize;
+    }
+}

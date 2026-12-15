@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill mixer, part 2: lo[t] = f16(silu(li[t][0..256] / 4)) (tiles, K = 256), inj[t] = li[t][256..260] / 4.
+// One workgroup of 256 threads per token.
+#include "common.glsl"
+#include "pf.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf li;     // f32[T][stride] from the down(+inject) GEMM
+    uint64_t lo;   // f16 tiles, K = 256
+    F32Buf inj;    // f32[T][4]
+    F32Buf lo32;   // debug: f32[T][256] copy of lo before the rounding, or 0
+    uint64_t lo_lo; // lo parts of lo, or 0
+    uint stride;
+    uint nseg;     // K segments of the down GEMM (gemm_f16): li = sum of nseg partials, seg floats apart
+    uint seg;
+    uint pad;
+} p;
+// sum of the partials of element i, in segment order
+float li(uint i) {
+    float v = p.li.v[i];
+    for (uint z = 1u; z < p.nseg; z++) v += p.li.v[z * p.seg + i];
+    return v;
+}
+void main() {
+    uint t = gl_WorkGroupID.x, j = gl_LocalInvocationIndex;
+    float v = li(p.stride * t + j) * 0.25;
+    float l = v / (1.0 + exp(-v));
+    put16(p.lo, p.lo_lo, tile16(t, j, 16u), l);
+    if (uint64_t(p.lo32) != 0ul) p.lo32.v[256u * t + j] = l;
+    if (j < 4u) p.inj.v[4u * t + j] = li(p.stride * t + 256u + j) * 0.25;
+}

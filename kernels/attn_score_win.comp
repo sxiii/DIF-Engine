@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Indexer block scores of a decode window (TODO Q6): the same scores as `attn_score.comp`, bit for bit,
+// for COLS columns (column c at position pos + c, queries iq [c][512]) in one grid:
+//   score[c][b] = scale · Σ_hh max(iq[c][hh] · pooled[b], 0)   for b < nv_c = (pos + c + 1) / 4
+//   - every pooled key is read once for all columns (`attn_score` reads it once per column),
+//   - a lane keeps its 4 dims of every column's 4 query heads in registers (`attn_score`: 16 loads from
+//     shared memory per block),
+//   - the products, the reductions over the wave and the sums over the heads are the same expressions.
+// Grid: ceil(max blocks / 64) workgroups × 256 threads; wave w of workgroup g scores blocks 64g + 8w .. +7.
+// Workgroups past the last column's nv exit at once. `attn_score` stays for the prefill (its rounds
+// have more columns) and as the first form (`ATTN_SCORE_WIN=0`).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint COLS = 1;   // 1 … 4
+layout(push_constant, scalar) uniform P {
+    U32Buf step;    // u32[0] = position of column 0
+    F32Buf iq;      // f32 [col][512]
+    F16Buf pooled;  // f16 [block][128]
+    F32Buf score;   // out f32 [col][stride]
+    float scale;
+    uint stride;    // blocks between the columns' score arrays
+} p;
+#include "ordered_sum.glsl"
+void main() {
+    uint pos = p.step.v[0];
+    uint nvmax = (pos + COLS) / 4u;   // nv of the last column
+    uint base = gl_WorkGroupID.x * 64u;
+    if (base >= nvmax) return;
+    uint l = gl_SubgroupInvocationID;
+    vec4 q[16];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        [[unroll]] for (uint hh = 0u; hh < 4u; hh++) {
+            if (c < COLS) {
+                uint qo = 512u * c + hh * 128u + 4u * l;
+                q[c * 4u + hh] = vec4(p.iq.v[qo], p.iq.v[qo + 1u], p.iq.v[qo + 2u], p.iq.v[qo + 3u]);
+            } else {
+                q[c * 4u + hh] = vec4(0.0);
+            }
+        }
+    }
+    for (uint k = 0u; k < 8u; k++) {
+        uint b = base + gl_SubgroupID * 8u + k;
+        if (b >= nvmax) break;
+        uint o = b * 128u + 4u * l;
+        vec4 kv = vec4(float(p.pooled.v[o]), float(p.pooled.v[o + 1u]), float(p.pooled.v[o + 2u]),
+                       float(p.pooled.v[o + 3u]));
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            if (c < COLS) {
+                float s = 0.0;
+                [[unroll]] for (uint hh = 0u; hh < 4u; hh++) {
+                    float d = subgroupAdd(dot(kv, q[c * 4u + hh]));
+                    s = ordered_sum(s, max(d, 0.0));
+                }
+                s *= p.scale;
+                if (l == 0u && b < (pos + c + 1u) / 4u) p.score.v[c * p.stride + b] = s > 0.0 ? s : 0.0;
+            }
+        }
+    }
+}

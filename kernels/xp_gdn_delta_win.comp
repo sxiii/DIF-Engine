@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// KT3. Specialize only the benchmark pipeline.
+#define TUNE_DELTA
+#include "gdn_delta_win.glsl"

@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Two-product expert GEMM of the prefill with a scale per sub-block (inc/gemm_exps.glsl), weights iq4_xs.
+#include "common.glsl"
+#include "gemm_exps.glsl"
+#include "w16s_iq4_xs.glsl"

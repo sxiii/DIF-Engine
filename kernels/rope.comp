@@ -1,0 +1,49 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// In-place rotate-half RoPE on q rows [n][nh*hd] and k rows [n][nkv*hd]; cos/sin [n][hd/2].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf q;
+    F32Buf k;
+    F16Buf k16; // f16 twin of the rotated k — what attention actually reads
+    F32Buf cos;
+    F32Buf sin;
+    uint n;
+    uint nh;
+    uint nkv;
+    uint hd;
+} p;
+void main() {
+    uint half_ = p.hd / 2u;
+    uint heads = p.nh + p.nkv;
+    uint total = p.n * heads * half_;
+    for (uint idx = gl_GlobalInvocationID.x; idx < total;
+         idx += gl_WorkGroupSize.x * gl_NumWorkGroups.x) {
+        uint i = idx % half_;
+        uint head = (idx / half_) % heads;
+        uint pos = idx / (half_ * heads);
+        float cs = p.cos.v[pos * half_ + i];
+        float sn = p.sin.v[pos * half_ + i];
+        uint base;
+        if (head < p.nh) {
+            base = pos * p.nh * p.hd + head * p.hd + i;
+            float a = p.q.v[base];
+            float b = p.q.v[base + half_];
+            p.q.v[base] = a * cs - b * sn;
+            p.q.v[base + half_] = b * cs + a * sn;
+        } else {
+            base = pos * p.nkv * p.hd + (head - p.nh) * p.hd + i;
+            float a = p.k.v[base];
+            float b = p.k.v[base + half_];
+            float ra = a * cs - b * sn;
+            float rb = b * cs + a * sn;
+            p.k.v[base] = ra;
+            p.k.v[base + half_] = rb;
+            // f16 twin: K rows are read n/8 times per attention workgroup — f16 halves
+            // that traffic at a rounding cost attention provably tolerates (see TODO C).
+            p.k16.v[base] = float16_t(ra);
+            p.k16.v[base + half_] = float16_t(rb);
+        }
+    }
+}

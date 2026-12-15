@@ -1,0 +1,11 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// h[k] = silu(g[k]) * u[k] for k < n (256 threads per workgroup, n a multiple of 256).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { F32Buf g; F32Buf u; F32Buf h; uint n; uint pad; } p;
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    float g = p.g.v[k];
+    p.h.v[k] = g / (1.0 + exp(-g)) * p.u.v[k];
+}

@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill on a tiered K/V cache (TODO DC3): before a layer's rounds of `pf_attn_pair`, every selected block
+// whose four cells are cold for the chunk (`cell + HOT < ring_end`) is copied from host memory
+// to the card once, into a stage slot, and the stage map says
+// so. `pf_attn_pair` then reads those cells from the stage: the same bytes, read over the link once per
+// layer and chunk instead of once per pair of columns that selects them (DC1: 7–25× fewer bytes).
+//
+//   map   u32[blocks]: the block's stage slot, NONE (not claimed), CLAIM (being claimed) or OVER (no slot
+//                      left: `pf_attn_pair` reads it from host memory as before)
+//   count u32:         slots given out in this layer
+//   stage planes       K and V, a block = its 4 cells × 2 kv heads back to back, as in the host planes
+//
+// Workgroup = one column of the chunk (all rounds' selections are in `sel`, `sel_stride` apart). Its
+// threads claim the column's cold blocks (compare-and-swap on the map entry: columns that select the same
+// block stage it once), list the ones they got a slot for, and copy them together in 16-byte words.
+// The map is emptied (NONE) and the count zeroed before each layer's dispatch.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint HOT = 4096;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer A32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer R128 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer O128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint ring_end;
+    uint pad;
+    U32Buf sel;      // u32[] selected blocks per column, `sel_stride` words apart; the count at word 512
+    A32 map;
+    A32 count;
+    uint64_t sk;     // stage planes
+    uint64_t sv;
+    uint64_t kh;     // host planes
+    uint64_t vh;
+    uint sel_stride;
+    uint slots;      // stage slots
+} p;
+const uint NONE = 0xFFFFFFFFu;
+const uint CLAIM = 0xFFFFFFFEu;
+const uint OVER = 0xFFFFFFFDu;
+const uint WORDS = 136u;             // 16-byte words of a block in one plane: 4 cells × 2 heads × 272 B
+shared uint list[512];
+shared uint slot_of[512];
+shared uint nl;
+void main() {
+    uint col = gl_WorkGroupID.x, L = gl_LocalInvocationIndex;
+    uint so = col * p.sel_stride;
+    uint n = p.sel.v[so + 512u];
+    if (L == 0u) nl = 0u;
+    barrier();
+    for (uint i = L; i < n; i += 256u) {
+        uint b = p.sel.v[so + i];
+        if (b * 4u + 3u + HOT >= p.ring_end) continue;   // a cell of it is in the ring for this round
+        if (atomicCompSwap(p.map.v[b], NONE, CLAIM) != NONE) continue;
+        uint s = atomicAdd(p.count.v[0], 1u);
+        if (s >= p.slots) {
+            p.map.v[b] = OVER;
+            continue;
+        }
+        uint k = atomicAdd(nl, 1u);
+        list[k] = b;
+        slot_of[k] = s;
+    }
+    barrier();
+    uint m = nl;
+    for (uint w = L; w < m * 2u * WORDS; w += 256u) {
+        uint k = w / (2u * WORDS), r = w % (2u * WORDS);
+        bool v = r >= WORDS;
+        uint q = v ? r - WORDS : r;
+        uint64_t from = (v ? p.vh : p.kh) + uint64_t(list[k]) * uint64_t(16u * WORDS);
+        uint64_t to = (v ? p.sv : p.sk) + uint64_t(slot_of[k]) * uint64_t(16u * WORDS);
+        O128(to).v[q] = R128(from).v[q];
+    }
+    // the map entries name their slots: nothing reads them before the next dispatch (pipeline barrier)
+    for (uint k = L; k < m; k += 256u) p.map.v[list[k]] = slot_of[k];
+}

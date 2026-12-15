@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Order-independent 2×u32 hash of a byte range (must equal engine::weights::cpu_hash):
+//   a = Σ w_i * (i * 0x9E3779B1 | 1),  b = Σ (w_i ^ (i * 0x85EBCA77))   (wrapping)
+// w_i = little-endian u32 word i, the last partial word zero-padded.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { U32Buf src; U32Buf dst; uint nbytes; uint slot; } p;
+void main() {
+    uint nw = (p.nbytes + 3u) / 4u;
+    uint tail = p.nbytes & 3u;
+    uint a = 0u, b = 0u;
+    for (uint i = gl_GlobalInvocationID.x; i < nw; i += gl_NumWorkGroups.x * 256u) {
+        uint w = p.src.v[i];
+        if (tail != 0u && i == nw - 1u) w &= (1u << (8u * tail)) - 1u;
+        a += w * ((i * 0x9E3779B1u) | 1u);
+        b += w ^ (i * 0x85EBCA77u);
+    }
+    a = subgroupAdd(a);
+    b = subgroupAdd(b);
+    if (subgroupElect()) {
+        atomicAdd(p.dst.v[2u * p.slot], a);
+        atomicAdd(p.dst.v[2u * p.slot + 1u], b);
+    }
+}

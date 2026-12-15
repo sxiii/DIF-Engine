@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Sum K-segment GEMM partials: dst[i] = sum_{s < nseg} src[s * stride + i].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf src;
+    F32Buf dst;
+    uint total;
+    uint nseg;
+    uint stride;
+    uint pad1;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.total) return;
+    float s = 0.0;
+    for (uint t = 0; t < p.nseg; t++) s += p.src.v[t * p.stride + i];
+    p.dst.v[i] = s;
+}

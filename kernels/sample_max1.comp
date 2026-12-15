@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Greedy draft sampler, stage 1 (TODO A5): the two largest keys of logits [g · 4096, (g + 1) · 4096), written
+// to cand[2 g], cand[2 g + 1]. Keys as in inc/sample.glsl (larger logit first, lower id on ties, NaN = empty),
+// so the best key is what the sort-based sampler picks at temperature 0. 256 threads × 16 logits; a wave
+// merges its lanes' pairs with xor shuffles, thread 0 merges the 8 waves.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define SAMPLE_SLICE 4096u
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf { uint64_t v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf logits;
+    U64Buf cand;
+    uint n_vocab;
+    uint pad;
+} p;
+uint64_t key(float l, uint tok) {
+    if (isnan(l)) return 0ul;
+    uint b = floatBitsToUint(l);
+    uint o = (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+    return (uint64_t(o) << 32) | uint64_t(~tok);
+}
+shared uint64_t wv[16];
+void merge(inout uint64_t a1, inout uint64_t a2, uint64_t b1, uint64_t b2) {
+    uint64_t lo = min(a1, b1);
+    a1 = max(a1, b1);
+    a2 = max(lo, max(a2, b2));
+}
+void main() {
+    uint t = gl_LocalInvocationIndex, base = gl_WorkGroupID.x * SAMPLE_SLICE;
+    uint64_t k1 = 0ul, k2 = 0ul;
+    for (uint j = 0u; j < 16u; j++) {
+        uint tok = base + t + 256u * j;
+        merge(k1, k2, tok < p.n_vocab ? key(p.logits.v[tok], tok) : 0ul, 0ul);
+    }
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+        uvec4 mine = uvec4(uint(k1), uint(k1 >> 32), uint(k2), uint(k2 >> 32));
+        uvec4 other = subgroupShuffleXor(mine, o);
+        merge(k1, k2, (uint64_t(other.y) << 32) | uint64_t(other.x), (uint64_t(other.w) << 32) | uint64_t(other.z));
+    }
+    if ((t & 31u) == 0u) {
+        wv[2u * (t >> 5)] = k1;
+        wv[2u * (t >> 5) + 1u] = k2;
+    }
+    barrier();
+    if (t == 0u) {
+        for (uint w = 1u; w < 8u; w++) merge(k1, k2, wv[2u * w], wv[2u * w + 1u]);
+        p.cand.v[2u * gl_WorkGroupID.x] = k1;
+        p.cand.v[2u * gl_WorkGroupID.x + 1u] = k2;
+    }
+}

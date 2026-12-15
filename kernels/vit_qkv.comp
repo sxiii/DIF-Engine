@@ -1,0 +1,50 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vision tower (TODO V5): the fused qkv GEMM output -> the operands of vit_attn.
+//   row = c[n] + bias  (3456 = q | k | v, each 16 heads × 72)
+//   q, k: 2-D RoPE per head: pair j < 36 turns (e[j], e[j + 36]) by the patch's angle j (cos / sin table from
+//         the host, reference::vit::rope_2d); q is also scaled by 1 / sqrt(72)
+//   dst[which][head][patch tile of 16][g < 5][patch][16] f16: the head's 72 dims padded to 80 with zeros.
+//   One layout serves all three uses in vit_attn (q as A rows, k as B columns, v as B rows).
+// Workgroup = one patch, thread = (which, head, g): 240 of 256 work. Patches in [n, n_pad) are zero.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf c;        // f32 [n][3456]
+    F32Buf bias;     // f32 [3456]
+    F32Buf rope;     // f32 [n][36][cos, sin]
+    D128 dst;
+    uint n;
+    uint n_pad;      // multiple of 64
+    float scale;
+} p;
+const uint W = 1152u, HD = 72u, HALF = 36u;
+void main() {
+    uint n = gl_WorkGroupID.x, L = gl_LocalInvocationIndex;
+    if (L >= 240u) return;
+    uint which = L / 80u, head = (L % 80u) / 5u, g = L % 5u;
+    float v[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        uint d = 16u * g + i;
+        v[i] = 0.0;
+        if (n < p.n && d < HD) {
+            uint o = which * W + head * HD;
+            float self = p.c.v[n * 3u * W + o + d] + p.bias.v[o + d];
+            if (which == 2u) {
+                v[i] = self;
+            } else {
+                uint j = d < HALF ? d : d - HALF, d2 = d < HALF ? d + HALF : d - HALF;
+                float other = p.c.v[n * 3u * W + o + d2] + p.bias.v[o + d2];
+                float cs = p.rope.v[(n * HALF + j) * 2u], sn = p.rope.v[(n * HALF + j) * 2u + 1u];
+                float r = d < HALF ? self * cs - other * sn : other * sn + self * cs;
+                v[i] = which == 0u ? r * p.scale : r;
+            }
+        }
+    }
+    // f16 units: ((which · 16 + head) · n_pad · 80) + ((n / 16) · 5 + g) · 256 + (n % 16) · 16
+    uint e = (which * 16u + head) * p.n_pad * 5u + ((n >> 4) * 5u + g) * 16u + (n & 15u);
+    p.dst.v[2u * e] = uvec4(h2(vec2(v[0], v[1])), h2(vec2(v[2], v[3])), h2(vec2(v[4], v[5])), h2(vec2(v[6], v[7])));
+    p.dst.v[2u * e + 1u] = uvec4(h2(vec2(v[8], v[9])), h2(vec2(v[10], v[11])), h2(vec2(v[12], v[13])), h2(vec2(v[14], v[15])));
+}

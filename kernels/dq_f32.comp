@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Weight decode to f16 tiles for the prefill GEMM (inc/dq.glsl), type f32.
+#include "common.glsl"
+#include "dq.glsl"
+#include "w16_f32.glsl"

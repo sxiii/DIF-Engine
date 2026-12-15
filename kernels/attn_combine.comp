@@ -1,0 +1,60 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Merges the per-chunk partials of attn_sparse and applies the output gate:
+//   o[h] = (Σ_c e^(m_c − M) acc_c) / (Σ_c e^(m_c − M) l_c) · sigmoid(gate[h])
+// 16 workgroups (heads) × 256 threads (dims).
+// TODO K4: the same bits as the first form (`xp_attn_combine.comp`, `ATTN_XP=1`), which walked the chunks
+// twice in a row with one dependent load per step. Here thread c < nch loads chunk c's m and l once, the
+// workgroup takes the max, thread c writes e_c to shared memory (−1 marks an empty chunk), and the sums
+// run in the same chunk order with the acc loads issued CB at a time.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf part;   // f32 [16][n_chunks][258]
+    F32Buf qf;     // f32[8192] q | gate interleaved per head (gate of head h at 512h + 256)
+    F32Buf o;      // out f32[16 × 256]
+    uint nch;      // <= 256
+    uint pad;
+} p;
+#define CB 11u     // N_CHUNKS = 33 = 3 × 11
+shared float sh_e[256];
+shared float sh_l[256];
+shared float sh_mx[8];
+void main() {
+    // verify window: grid y = column; part [col][16][nch][258], qf [col][8192], o [col][4096]
+    uint h = gl_WorkGroupID.x, col = gl_WorkGroupID.y, i = gl_LocalInvocationIndex;
+    uint hc = col * 16u + h;
+    uint base = hc * p.nch * 258u;
+    float m = -1.0 / 0.0, l = 0.0;
+    if (i < p.nch) {
+        m = p.part.v[base + i * 258u];
+        l = p.part.v[base + i * 258u + 1u];
+    }
+    float wm = subgroupMax(m);
+    if (gl_SubgroupInvocationID == 0u) sh_mx[gl_SubgroupID] = wm;
+    barrier();
+    float mx = sh_mx[0];
+    for (uint w = 1u; w < gl_NumSubgroups; w++) mx = max(mx, sh_mx[w]);
+    if (i < p.nch) {
+        sh_e[i] = m == -1.0 / 0.0 ? -1.0 : exp(m - mx);
+        sh_l[i] = l;
+    }
+    barrier();
+    float sl = 0.0, sa = 0.0;
+    for (uint c0 = 0u; c0 < p.nch; c0 += CB) {
+        float a[CB];
+        // clamped instead of guarded, so the loads are not one branch (and one wait) each
+        [[unroll]] for (uint u = 0u; u < CB; u++)
+            a[u] = p.part.v[base + min(c0 + u, p.nch - 1u) * 258u + 2u + i];
+        [[unroll]] for (uint u = 0u; u < CB; u++) {
+            uint c = c0 + u;
+            if (c >= p.nch) break;
+            float e = sh_e[c];
+            if (e < 0.0) continue;
+            sl += e * sh_l[c];
+            sa += e * a[u];
+        }
+    }
+    float g = p.qf.v[8192u * col + 512u * h + 256u + i];
+    p.o.v[4096u * col + 256u * h + i] = sa / sl * (1.0 / (1.0 + exp(-g)));
+}

@@ -1,0 +1,126 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Bidirectional GQA attention (no causal mask) for text diffusion.
+// Workgroup = (query tile of 8, head), 256 threads = 8 warps. q/k are post-RoPE.
+// Eight queries share every K/V row read. The old one-query-per-workgroup version
+// re-read K+V per (query, head): 7.5 GB/layer of L2 traffic at n=512 — that WAS the
+// whole 2.76 ms/layer (compute was only ~2% of peak). Now each K/V row is read once
+// per workgroup and feeds all 8 queries.
+// Scores: one key per warp per iteration, lane-parallel dot over head_dim (128 = 4
+// chunks of 32 lanes); the 8 query dots reduce as two subgroupAdd(vec4). Scale is
+// applied BEFORE the probs are stored (rowmax/exp must see scaled scores).
+// probs is query-major [8][512] in shared; softmax: warp w owns query w (max sweep,
+// exp+sum sweep, normalize sweep — sum/inv stay in registers).
+// Context: thread (c, half) owns output column c of queries 4*hlf..4*hlf+3; every
+// V row load feeds 4 FMAs. grid = [ceil(n/8), nh, 1]; n <= 512, head_dim == 128.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf q;  // [n][nh*hd] — q is read once per workgroup, f32 is fine
+    F16Buf k;  // [n][nkv*hd] f16 — K/V rows are re-read by every query workgroup
+    F16Buf v;  // [n][nkv*hd] f16 (halved L2/VRAM traffic; dot products convert in-kernel)
+    F32Buf o; // [n][nh*hd]
+    uint n;
+    uint nh;
+    uint nkv;
+    uint hd;
+    float scale;
+    uint group;
+    uint pad1;
+    uint pad2;
+} p;
+shared float probs[8u * 512u];
+void main() {
+    uint pq0 = gl_WorkGroupID.x * 8u;
+    uint head = gl_WorkGroupID.y;
+    uint kvh = head / p.group;
+    uint t = gl_LocalInvocationIndex;
+    uint warp = t / 32u;
+    uint lane = t % 32u;
+    uint kstride = p.nkv * p.hd;
+    uint hstride = p.nh * p.hd;
+    // q chunks of the 8 queries into registers (32 floats). Queries past n clamp to the
+    // last valid row — their scores are duplicates, harmless, and the O stores are guarded.
+    float qv[8][4];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        uint qi = min(pq0 + i, p.n - 1u);
+        uint qb = qi * hstride + head * p.hd;
+        qv[i][0] = p.q.v[qb + lane];
+        qv[i][1] = p.q.v[qb + 32u + lane];
+        qv[i][2] = p.q.v[qb + 64u + lane];
+        qv[i][3] = p.q.v[qb + 96u + lane];
+    }
+    // scores: warp w takes keys w, w+8, ...; one K row read per key, reused by 8 queries
+    for (uint j = warp; j < p.n; j += 8u) {
+        uint kA = j * kstride + kvh * p.hd;
+        float k0 = float(p.k.v[kA + lane]);
+        float k1 = float(p.k.v[kA + 32u + lane]);
+        float k2 = float(p.k.v[kA + 64u + lane]);
+        float k3 = float(p.k.v[kA + 96u + lane]);
+        vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            s0[i] = qv[i][0] * k0 + qv[i][1] * k1 + qv[i][2] * k2 + qv[i][3] * k3;
+            s1[i] = qv[i + 4][0] * k0 + qv[i + 4][1] * k1 + qv[i + 4][2] * k2 + qv[i + 4][3] * k3;
+        }
+        s0 = subgroupAdd(s0) * p.scale;
+        s1 = subgroupAdd(s1) * p.scale;
+        if (lane == 0u) {
+            probs[0 * 512u + j] = s0.x;
+            probs[1 * 512u + j] = s0.y;
+            probs[2 * 512u + j] = s0.z;
+            probs[3 * 512u + j] = s0.w;
+            probs[4 * 512u + j] = s1.x;
+            probs[5 * 512u + j] = s1.y;
+            probs[6 * 512u + j] = s1.z;
+            probs[7 * 512u + j] = s1.w;
+        }
+    }
+    barrier();
+    // softmax: warp w owns query w
+    uint qi = warp;
+    float m = -3.4e38;
+    for (uint j = lane; j < p.n; j += 32u) m = max(m, probs[qi * 512u + j]);
+    m = subgroupMax(m);
+    float sum = 0.0;
+    for (uint j = lane; j < p.n; j += 32u) {
+        float e = exp(probs[qi * 512u + j] - m);
+        probs[qi * 512u + j] = e;
+        sum += e;
+    }
+    sum = subgroupAdd(sum);
+    float inv = 1.0 / sum;
+    for (uint j = lane; j < p.n; j += 32u) probs[qi * 512u + j] *= inv;
+    barrier();
+    // context: thread (c, hlf) accumulates column c of queries 4*hlf..4*hlf+3
+    uint c = t & 127u;
+    uint hlf = t >> 7;
+    uint voff = kvh * p.hd + c;
+    uint p0 = (hlf * 4u) * 512u;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    uint j = 0u;
+    for (; j + 2u <= p.n; j += 2u) {
+        float pv0 = float(p.v.v[j * kstride + voff]);
+        float pv1 = float(p.v.v[(j + 1u) * kstride + voff]);
+        a0 += probs[p0 + j] * pv0;
+        a1 += probs[p0 + 512u + j] * pv0;
+        a2 += probs[p0 + 1024u + j] * pv0;
+        a3 += probs[p0 + 1536u + j] * pv0;
+        a0 += probs[p0 + j + 1u] * pv1;
+        a1 += probs[p0 + 512u + j + 1u] * pv1;
+        a2 += probs[p0 + 1024u + j + 1u] * pv1;
+        a3 += probs[p0 + 1536u + j + 1u] * pv1;
+    }
+    if (j < p.n) {
+        float pv0 = float(p.v.v[j * kstride + voff]);
+        a0 += probs[p0 + j] * pv0;
+        a1 += probs[p0 + 512u + j] * pv0;
+        a2 += probs[p0 + 1024u + j] * pv0;
+        a3 += probs[p0 + 1536u + j] * pv0;
+    }
+    uint obase = head * p.hd + c;
+    uint q0 = pq0 + hlf * 4u;
+    if (q0 + 0u < p.n) p.o.v[(q0 + 0u) * hstride + obase] = a0;
+    if (q0 + 1u < p.n) p.o.v[(q0 + 1u) * hstride + obase] = a1;
+    if (q0 + 2u < p.n) p.o.v[(q0 + 2u) * hstride + obase] = a2;
+    if (q0 + 3u < p.n) p.o.v[(q0 + 3u) * hstride + obase] = a3;
+}

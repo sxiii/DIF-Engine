@@ -1,0 +1,206 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill sparse attention on the WMMA path for the Q8_0 K/V cache (TODO 7.7). Same job, grid, arguments and
+// output as attn_sparse.comp: workgroup (chunk c of 64 cells, 2 · column + kv head j) writes, for each of the
+// 8 q heads of kv head j, the partial (m, l, acc[256]) of its cells; attn_combine merges the chunks.
+// attn_sparse spends about 170 instructions per (cell, q head) and decodes every cell once per q head.
+//
+// A Q8_0 cell is {f16 d[8]; i8 q[256]}: value = d[dim / 32] · q[dim]. The integers are exact in f16, so they
+// go into the products as they are and the scales are applied in f32; only the float operand is split
+// (inc/f16split.glsl), its hi and lo parts side by side in one 16-wide operand:
+//   scores  T_b[cell][8 hi | 8 lo heads] = Σ_{dim in block b} k_int[cell][dim] · q[dim][head]
+//           s[cell][head] = scale · Σ_b d_k[cell][b] · (T_b hi + T_b lo / 4096)
+//   m = max_cell s,  e = exp(s − m),  l = Σ e                              (two passes, no running max)
+//   output  C_dt[8 hi | 8 lo heads][dim] = Σ_cell (64 e · d_v[cell][b])[head][cell] · v_int[cell][dim]
+//           acc[head][dim] = (C hi + C lo / 4096) / 64
+// (64: keeps e · d in the normal f16 range for the common cells; d ≤ 1023 cannot overflow, and a cache
+// whose values exceed 130,000 would not work in F16 either.) Every product is exact in f32; the sums are
+// f32 in a different order than attn_sparse, so the result is close to it, not equal (gate: --test prefill).
+// 8 waves. Phase 1: wave = (cell tile, 4 blocks); phase 2: wave = q head; phase 3: wave = block.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Q8W { uint v[]; };
+layout(push_constant, scalar) uniform P {
+    U32Buf step;   // u32[0] = position of column 0
+    U32Buf sel;    // u32[] selected blocks
+    U32Buf nsel;   // u32[0]
+    F32Buf q;      // f32[col][16 × 256] roped queries
+    uint64_t kc;   // Q8_0 cells [cell][2]{f16 d[8]; i8 q[256]}
+    uint64_t vc;
+    F32Buf part;   // out f32 [col][16][n_chunks][258]
+    float scale;
+    uint chunk;    // cells per workgroup: 64
+    uint sel_stride; // u32 words between the columns' sel / nsel
+    uint ring_end;
+    uint64_t kh;   // host planes, HOT != 0 only
+    uint64_t vh;
+} p;
+// Tiered cache (TODO T2), as in attn_sparse.comp: 0 = every cell at kc / vc; otherwise those are rings of
+// HOT cells and a cell below ring_end − HOT is read from kh / vh.
+layout(constant_id = 1) const uint HOT = 0;
+uint64_t cell_at(uint64_t card, uint64_t host, uint cell, uint j) {
+    if (HOT != 0u) {
+        if (cell + HOT < p.ring_end) card = host;
+        else cell = cell % HOT;
+    }
+    return card + uint64_t(cell * 2u + j) * 272ul;
+}
+#include "f16split.glsl"
+const uint NONE = 0xFFFFFFFFu;
+const float AS = 64.0;
+shared uint cells[64];
+shared uint qb[16 * 128];           // f16 pairs: [k-step][dim][8 hi | 8 lo]
+shared uint ab[8 * 384];            // f16 pairs, per wave: operand tiles (one 32-bit LDS store per pair:
+                                    // single f16 stores were most of the kernel's instructions)
+shared float tl[8 * 4 * 256];       // per wave: accumulators
+shared float el[64 * 8];            // e[cell][head]
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+// 8 integers of a cell (dims 8g .. 8g + 7) as f16 into ab[o ..]; zeros for a padding cell
+void ints8(uint64_t plane, uint64_t host, uint cell, uint j, uint g, uint o) {
+    uint a = 0u, b = 0u;
+    if (cell != NONE) {
+        Q8W w = Q8W(cell_at(plane, host, cell, j));
+        a = w.v[4u + 2u * g];
+        b = w.v[5u + 2u * g];
+    }
+    [[unroll]] for (uint t = 0u; t < 4u; t += 2u) {
+        ab[(o + t) / 2u] = h2(vec2(bitfieldExtract(int(a), int(8u * t), 8), bitfieldExtract(int(a), int(8u * t + 8u), 8)));
+        ab[(o + 4u + t) / 2u] = h2(vec2(bitfieldExtract(int(b), int(8u * t), 8), bitfieldExtract(int(b), int(8u * t + 8u), 8)));
+    }
+}
+// scale of block b of a cell
+float dscale(uint64_t plane, uint64_t host, uint cell, uint j, uint b) {
+    Q8W w = Q8W(cell_at(plane, host, cell, j));
+    return unpackHalf2x16(w.v[b >> 1]).xy[b & 1u];
+}
+void main() {
+    uint col = gl_WorkGroupID.y >> 1, j = gl_WorkGroupID.y & 1u, c = gl_WorkGroupID.x;
+    uint so = col * p.sel_stride;
+    uint pos = p.step.v[0] + col;
+    uint nv = (pos + 1u) / 4u;
+    uint ns4 = p.nsel.v[so] * 4u;
+    uint n = ns4 + (pos + 1u - nv * 4u);
+    uint L = gl_LocalInvocationIndex, w = gl_SubgroupID, l = gl_SubgroupInvocationID;
+    if (c * 64u >= n) {
+        // empty chunk (uniform per workgroup): attn_combine skips m = -inf
+        if (l == 0u) {
+            uint base = ((col * 16u + 8u * j + w) * gl_NumWorkGroups.x + c) * 258u;
+            p.part.v[base] = -1.0 / 0.0;
+            p.part.v[base + 1u] = 0.0;
+        }
+        return;
+    }
+    // ---- phase 0: the chunk's cells; the 8 queries as split f16 tiles
+    if (L < 64u) {
+        uint i = c * 64u + L;
+        cells[L] = i >= n ? NONE : i < ns4 ? p.sel.v[so + (i >> 2)] * 4u + (i & 3u) : nv * 4u + (i - ns4);
+    }
+    {
+        // thread = one dim: its row of the operand = 8 heads hi | 8 heads lo
+        [[unroll]] for (uint hh = 0u; hh < 8u; hh += 2u) {
+            uint qi = 4096u * col + 256u * (8u * j + hh) + L;
+            vec2 v = vec2(p.q.v[qi], p.q.v[qi + 256u]);
+            vec2 hs = split_hi(v);
+            qb[(L * 16u + hh) / 2u] = h2(hs);
+            qb[(L * 16u + 8u + hh) / 2u] = lo2(v, hs);
+        }
+    }
+    barrier();
+    // ---- phase 1: wave = (cell tile ct, blocks 4 hb .. 4 hb + 3); lane = (cell, half of a k-step)
+    {
+        uint ct = w & 3u, hb = w >> 2;
+        uint cell = cells[ct * 16u + (l >> 1)];
+        ACC acc[4];
+        [[unroll]] for (uint i = 0u; i < 4u; i++) acc[i] = ACC(0.0);
+        for (uint ks = 0u; ks < 8u; ks++) {
+            uint kk = 8u * hb + ks;
+            ints8(p.kc, p.kh, cell, j, 2u * kk + (l & 1u), w * 768u + (l >> 1) * 16u + 8u * (l & 1u));
+            MA am;
+            MB bm;
+            coopMatLoad(am, ab, w * 384u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(bm, qb, kk * 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint i = 0u; i < 4u; i++)
+                if ((ks >> 1) == i) acc[i] = coopMatMulAdd(am, bm, acc[i]);
+        }
+        [[unroll]] for (uint i = 0u; i < 4u; i++)
+            coopMatStore(acc[i], tl, (w * 4u + i) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    // ---- phase 2: wave = q head; lane = cells 2l, 2l + 1: scores, max, e, sum
+    uint base = ((col * 16u + 8u * j + w) * gl_NumWorkGroups.x + c) * 258u;
+    {
+        float s[2];
+        [[unroll]] for (uint u = 0u; u < 2u; u++) {
+            uint slot = 2u * l + u, cell = cells[slot];
+            s[u] = -1.0 / 0.0;
+            if (cell != NONE) {
+                Q8W kw = Q8W(cell_at(p.kc, p.kh, cell, j));
+                float a = 0.0;
+                [[unroll]] for (uint b = 0u; b < 8u; b++) {
+                    float d = unpackHalf2x16(kw.v[b >> 1]).xy[b & 1u];
+                    // T(ct, b) was stored by wave (b / 4) · 4 + ct as its accumulator b % 4
+                    uint o = (((b >> 2) * 4u + (slot >> 4)) * 4u + (b & 3u)) * 256u + (slot & 15u) * 16u + w;
+                    a += d * (tl[o] + tl[o + 8u] * (1.0 / LO_SCALE));
+                }
+                s[u] = a * p.scale;
+            }
+        }
+        float m = subgroupMax(max(s[0], s[1]));
+        float e0 = exp(s[0] - m), e1 = exp(s[1] - m);
+        float sum = subgroupAdd(e0 + e1);
+        el[(2u * l) * 8u + w] = e0;
+        el[(2u * l + 1u) * 8u + w] = e1;
+        if (l == 0u) {
+            p.part.v[base] = m;
+            p.part.v[base + 1u] = sum;
+        }
+    }
+    barrier();
+    // ---- phase 3: wave = block b (dims 32 b .. 32 b + 31 = 2 dim tiles); lane = (cell, half)
+    {
+        uint b = w;
+        ACC acc[2];
+        acc[0] = ACC(0.0);
+        acc[1] = ACC(0.0);
+        for (uint ct = 0u; ct < 4u; ct++) {
+            uint r = l >> 1, slot = ct * 16u + r, cell = cells[slot];
+            // A [8 hi | 8 lo heads][16 cells]: lane = (head l / 4, cells 4 (l % 4) .. + 3 of the tile)
+            {
+                uint hh = l >> 2, c0 = 4u * (l & 3u);
+                [[unroll]] for (uint t = 0u; t < 4u; t += 2u) {
+                    uint s0 = ct * 16u + c0 + t, c0c = cells[s0], c1c = cells[s0 + 1u];
+                    vec2 v = vec2(c0c != NONE ? el[s0 * 8u + hh] * dscale(p.vc, p.vh, c0c, j, b) : 0.0,
+                                  c1c != NONE ? el[(s0 + 1u) * 8u + hh] * dscale(p.vc, p.vh, c1c, j, b) : 0.0) * AS;
+                    vec2 hs = split_hi(v);
+                    ab[(w * 768u + hh * 16u + c0 + t) / 2u] = h2(hs);
+                    ab[(w * 768u + (8u + hh) * 16u + c0 + t) / 2u] = lo2(v, hs);
+                }
+            }
+            // B [16 cells][16 dims] for the two dim tiles of the block
+            [[unroll]] for (uint dtl = 0u; dtl < 2u; dtl++)
+                ints8(p.vc, p.vh, cell, j, 2u * (2u * b + dtl) + (l & 1u),
+                      w * 768u + 256u + dtl * 256u + r * 16u + 8u * (l & 1u));
+            MA am;
+            MB b0, b1;
+            coopMatLoad(am, ab, w * 384u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, ab, w * 384u + 128u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b1, ab, w * 384u + 256u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            acc[0] = coopMatMulAdd(am, b0, acc[0]);
+            acc[1] = coopMatMulAdd(am, b1, acc[1]);
+        }
+        coopMatStore(acc[0], tl, w * 1024u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[1], tl, w * 1024u + 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        // lane = (q head l / 4, 8 dims of the block's 32)
+        uint hh = l >> 2, dtl = (l >> 1) & 1u, d0 = 8u * (l & 1u);
+        uint ob = ((col * 16u + 8u * j + hh) * gl_NumWorkGroups.x + c) * 258u + 2u + 32u * b + 8u * (l & 3u);
+        [[unroll]] for (uint t = 0u; t < 8u; t++) {
+            uint o = w * 1024u + dtl * 256u + hh * 16u + d0 + t;
+            p.part.v[ob + t] = (tl[o] + tl[o + 128u] * (1.0 / LO_SCALE)) * (1.0 / AS);
+        }
+    }
+}

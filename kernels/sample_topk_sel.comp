@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// sample_topk.comp with the selection of inc/sample.glsl (`sample_top64`) in place of the bitonic sort
+// (TODO H3, 2026-12-08): the same keys in the same places, so the same sample.
+#define SAMPLE_SELECT 1
+#include "sample_topk_body.glsl"

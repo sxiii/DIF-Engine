@@ -1,0 +1,8 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Expert GEMM of the prefill (inc/gemm_exp.glsl), weights q4_k.
+#include "common.glsl"
+// words a thread holds of its next weight block (inc/gemm_exp.glsl WAHEAD, TODO F25)
+#define W16_RAW 12
+#include "gemm_exp.glsl"
+#include "w16_q4_k.glsl"

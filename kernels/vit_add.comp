@@ -1,0 +1,22 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vision tower (TODO V5): dst[n][i] = c[n][i] + add[i] (one bias row) or + add[n][i] (per_token: the patch
+// bias plus the resized position table, prepared by the host). c is a GEMM output with c_stride floats per
+// token. Thread = one element.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf c;
+    F32Buf add;
+    F32Buf dst;
+    uint width;
+    uint c_stride;
+    uint n;
+    uint per_token;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint n = idx / p.width, i = idx % p.width;
+    if (n >= p.n) return;
+    p.dst.v[idx] = p.c.v[n * p.c_stride + i] + p.add.v[(p.per_token != 0u ? n * p.width : 0u) + i];
+}

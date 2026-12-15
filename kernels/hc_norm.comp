@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Hyper-connection stream norm: xn[i + 2048 s] = rms(res[:, s]) * gamma[i + 2048 s] for the 4 streams.
+// One workgroup of 256 per stream, 8 elements per thread.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { F32Buf res; F32Buf gamma; F32Buf xn; float eps; uint pad; } p;
+shared float part[8];
+void main() {
+    uint base = gl_WorkGroupID.x * 2048u, t = gl_LocalInvocationIndex;
+    float v[8];
+    float ss = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) { v[j] = p.res.v[base + t + 256u * j]; ss += v[j] * v[j]; }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) part[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += part[i];
+    float scale = 1.0 / sqrt(tot / 2048.0 + p.eps);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = base + t + 256u * j;
+        p.xn.v[i] = v[j] * scale * p.gamma.v[i];
+    }
+}

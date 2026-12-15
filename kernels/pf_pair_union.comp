@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill attention with query pairs (TODO D2), stage 1: the union of the blocks that the two queries of
+// a pair read. Workgroup = pair (columns 2 · pair and 2 · pair + 1 of the round). The idea is the
+// Strata-7900XTX fork's `pa_pair_union_kernel` (MIT; research/04 §B14); there the sorted lists are merged
+// along the merge path, here both go through a bitmap over the blocks, which needs no order and writes
+// the union in ascending block order as well.
+//   u[pair · USTRIDE]          number of records
+//   u[pair · USTRIDE + 1 + r]  block << 2 | bit 0: column A selected the block | bit 1: column B did
+// A column also reads its tail, the cells of the block that is not complete at its position
+// (attn_sparse: cells 4 nv .. pos). That block gets a record too, with whatever selection bits it has
+// (none for the later column; the earlier column's tail block can be a selected block of the later one);
+// `pf_attn_pair` adds the tail cells to the column's mask by position.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;     // u32[0] = position of column 0
+    U32Buf sel;      // u32[] selected blocks per column, ascending
+    U32Buf nsel;     // u32[0] per column
+    U32Buf u;        // out, see above
+    uint sel_stride; // u32 words between the columns' sel / nsel
+    uint cols;       // columns of the round; an odd count leaves the last pair with column A only
+} p;
+const uint USTRIDE = 1028u;                 // 1 + 2 · 512 selected + 2 tail blocks, padded
+// 262144 positions = 65,536 blocks = 2,048 words per column: 16 KB of shared memory
+layout(constant_id = 0) const uint WORDS = 2048u;
+shared uint bm[2 * WORDS];
+shared uint wsum[8];
+void main() {
+    uint pair = gl_WorkGroupID.x, L = gl_LocalInvocationIndex;
+    uint ca = 2u * pair, cb = ca + 1u;
+    bool has_b = cb < p.cols;
+    uint pa = p.step.v[0] + ca, pb = pa + 1u;
+    uint nva = (pa + 1u) / 4u, nvb = (pb + 1u) / 4u;
+    bool tail_a = pa + 1u > nva * 4u, tail_b = has_b && pb + 1u > nvb * 4u;
+    // every block either column can name is below this word
+    uint nw = min(WORDS, (has_b ? nvb : nva) / 32u + 1u);
+    for (uint i = L; i < nw; i += 256u) {
+        bm[i] = 0u;
+        bm[WORDS + i] = 0u;
+    }
+    barrier();
+    uint na = p.nsel.v[ca * p.sel_stride], nb = has_b ? p.nsel.v[cb * p.sel_stride] : 0u;
+    for (uint i = L; i < na; i += 256u) {
+        uint b = p.sel.v[ca * p.sel_stride + i];
+        atomicOr(bm[b >> 5], 1u << (b & 31u));
+    }
+    for (uint i = L; i < nb; i += 256u) {
+        uint b = p.sel.v[cb * p.sel_stride + i];
+        atomicOr(bm[WORDS + (b >> 5)], 1u << (b & 31u));
+    }
+    barrier();
+    // thread = `per` consecutive words; the records before a thread = an exclusive sum in thread order
+    uint per = (nw + 255u) / 256u, w0 = L * per, w1 = min(w0 + per, nw);
+    uint cnt = 0u;
+    for (uint w = w0; w < w1; w++) {
+        uint t = 0u;
+        if (tail_a && (nva >> 5) == w) t |= 1u << (nva & 31u);
+        if (tail_b && (nvb >> 5) == w) t |= 1u << (nvb & 31u);
+        cnt += uint(bitCount(bm[w] | bm[WORDS + w] | t));
+    }
+    uint before = subgroupExclusiveAdd(cnt);
+    uint wave_total = subgroupAdd(cnt);
+    if (gl_SubgroupInvocationID == 0u) wsum[gl_SubgroupID] = wave_total;
+    barrier();
+    uint total = 0u;
+    for (uint w = 0u; w < gl_NumSubgroups; w++) {
+        if (w < gl_SubgroupID) before += wsum[w];
+        total += wsum[w];
+    }
+    uint base = pair * USTRIDE;
+    if (L == 0u) p.u.v[base] = total;
+    uint at = base + 1u + before;
+    for (uint w = w0; w < w1; w++) {
+        uint a = bm[w], b = bm[WORDS + w], t = 0u;
+        if (tail_a && (nva >> 5) == w) t |= 1u << (nva & 31u);
+        if (tail_b && (nvb >> 5) == w) t |= 1u << (nvb & 31u);
+        uint m = a | b | t;
+        while (m != 0u) {
+            uint bit = uint(findLSB(m));
+            m &= m - 1u;
+            p.u.v[at++] = (w * 32u + bit) << 2 | ((a >> bit) & 1u) | (((b >> bit) & 1u) << 1);
+        }
+    }
+}

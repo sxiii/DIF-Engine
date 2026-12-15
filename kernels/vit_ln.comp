@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vision tower (TODO V5): residual add, LayerNorm and the f16 pack for the next GEMM in one pass.
+//   x[n] += c[n] + bias            (c != 0: the previous sub-block's GEMM output; x is written back)
+//   y = (x[n] − mean) / sqrt(var + eps) · gamma + beta       over the 1152 values of patch n
+//   dst = y as f16 tiles (pack16's layout), K = 1152; or, MERGE, K = 4608 with the four patches of a 2 × 2
+//   group side by side: token n / 4, column group (n % 4) · 72 + g  (the merger's input)
+// Workgroup = one patch, thread = one column group of 16 (72 of the 128 threads work). The mean is taken
+// first and the variance from the differences: the residual has outliers near 1e4 late in the tower.
+// Patches in [n, groups) get zero tiles.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MERGE = 0;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf x;        // f32 [n][1152], in / out
+    F32Buf c;        // f32 [n][c_stride] or 0
+    F32Buf bias;     // f32 [1152], with c
+    F32Buf gamma;
+    F32Buf beta;
+    D128 dst;
+    uint n;
+    uint c_stride;
+    float eps;
+} p;
+const uint W = 1152u, KG = 72u;
+shared float red[4];
+float group_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float s = red[0] + red[1] + red[2] + red[3];
+    barrier();
+    return s;
+}
+void main() {
+    uint n = gl_WorkGroupID.x, g = gl_LocalInvocationIndex;
+    bool live = g < KG && n < p.n;
+    float v[16];
+    float s = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        v[i] = 0.0;
+        if (live) {
+            uint o = n * W + 16u * g + i;
+            v[i] = p.x.v[o];
+            if (uint64_t(p.c) != 0ul) {
+                v[i] += p.c.v[n * p.c_stride + 16u * g + i] + p.bias.v[16u * g + i];
+                p.x.v[o] = v[i];
+            }
+            s += v[i];
+        }
+    }
+    float mean = group_sum(s) / float(W);
+    float ss = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        v[i] -= mean;
+        ss += live ? v[i] * v[i] : 0.0;
+    }
+    float inv = inversesqrt(group_sum(ss) / float(W) + p.eps);
+    if (g >= KG) return;
+    [[unroll]] for (uint i = 0u; i < 16u; i++)
+        v[i] = live ? v[i] * inv * p.gamma.v[16u * g + i] + p.beta.v[16u * g + i] : 0.0;
+    uint tok = MERGE != 0u ? n >> 2 : n, gg = MERGE != 0u ? (n & 3u) * KG + g : g, kg = MERGE != 0u ? 4u * KG : KG;
+    uint e = ((tok >> 6) * kg + gg) * 64u + (tok & 63u);
+    p.dst.v[2u * e] = uvec4(h2(vec2(v[0], v[1])), h2(vec2(v[2], v[3])), h2(vec2(v[4], v[5])), h2(vec2(v[6], v[7])));
+    p.dst.v[2u * e + 1u] = uvec4(h2(vec2(v[8], v[9])), h2(vec2(v[10], v[11])), h2(vec2(v[12], v[13])), h2(vec2(v[14], v[15])));
+}

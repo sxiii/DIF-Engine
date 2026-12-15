@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// First form (TODO K4: `ATTN_XP=1`): kept to check the new kernel bit for bit and to time against it.
+// Indexer top-k for one token: the k (= 512) best of nv = (pos + 1) / 4 block scores, larger score first and
+// the lower block index on ties (as the reference's sort), written in ascending block order.
+// If nv <= k every block is taken. One workgroup of 1024 threads: radix select of the k-th largest key
+// (scores are >= 0, so their f32 bits order like u32), then an index-ordered compaction with two scans.
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;   // u32[0] = position
+    F32Buf score;  // f32[nv]
+    U32Buf sel;    // out u32[k] selected blocks, ascending
+    U32Buf nsel;   // out u32[0] = number selected (min(nv, k))
+    uint k;
+    uint stride;   // blocks between the columns' score arrays
+} p;
+shared uint hist[256];
+shared uint sh_prefix;
+shared uint sh_remain;
+shared uint wsum[32];
+
+// Exclusive prefix sum over the workgroup (thread order).
+uint scan_excl(uint v) {
+    uint inc = subgroupInclusiveAdd(v);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) wsum[gl_SubgroupID] = inc;
+    barrier();
+    uint off = 0u;
+    for (uint w = 0u; w < gl_SubgroupID; w++) off += wsum[w];
+    barrier();
+    return off + inc - v;
+}
+
+void main() {
+    // verify window: workgroup x = column at position pos + col; sel / nsel of column c at + c · (k + 4) words
+    uint col = gl_WorkGroupID.x;
+    uint so = col * (p.k + 4u), sco = col * p.stride;
+    uint pos = p.step.v[0] + col;
+    uint nv = (pos + 1u) / 4u;
+    uint lid = gl_LocalInvocationIndex;
+    if (nv <= p.k) {
+        for (uint b = lid; b < nv; b += 1024u) p.sel.v[so + b] = b;
+        if (lid == 0u) p.nsel.v[so] = nv;
+        return;
+    }
+    uint prefix = 0u, mask = 0u, remain = p.k;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (lid < 256u) hist[lid] = 0u;
+        barrier();
+        for (uint b = lid; b < nv; b += 1024u) {
+            uint key = floatBitsToUint(p.score.v[sco + b]);
+            if ((key & mask) == prefix) atomicAdd(hist[(key >> uint(shift)) & 255u], 1u);
+        }
+        barrier();
+        if (lid == 0u) {
+            uint acc = 0u;
+            for (int d = 255; d >= 0; d--) {
+                uint c = hist[d];
+                if (acc + c >= remain) {
+                    sh_prefix = prefix | (uint(d) << uint(shift));
+                    sh_remain = remain - acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        barrier();
+        prefix = sh_prefix;
+        remain = sh_remain;
+        mask |= 255u << uint(shift);
+        barrier();
+    }
+    // prefix = the k-th largest key T; take every key > T and the first `remain` keys == T by index.
+    uint per = (nv + 1023u) / 1024u;
+    uint b0 = min(lid * per, nv), b1 = min(b0 + per, nv);
+    uint ne = 0u;
+    for (uint b = b0; b < b1; b++) ne += floatBitsToUint(p.score.v[sco + b]) == prefix ? 1u : 0u;
+    uint er = scan_excl(ne);
+    uint ns = 0u;
+    uint e = er;
+    for (uint b = b0; b < b1; b++) {
+        uint key = floatBitsToUint(p.score.v[sco + b]);
+        if (key > prefix) ns++;
+        else if (key == prefix) { if (e < remain) ns++; e++; }
+    }
+    uint off = scan_excl(ns);
+    e = er;
+    for (uint b = b0; b < b1; b++) {
+        uint key = floatBitsToUint(p.score.v[sco + b]);
+        bool take = key > prefix;
+        if (key == prefix) { take = e < remain; e++; }
+        if (take) p.sel.v[so + off++] = b;
+    }
+    if (lid == 0u) p.nsel.v[so] = p.k;
+}

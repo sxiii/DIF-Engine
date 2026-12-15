@@ -1,0 +1,87 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// PLE injection at the top of layer 1 for a verify window of `cols` columns (TODO 6.3 / 6.4), same arithmetic
+// per column as ple_mix.comp (one workgroup of 256 per stream). The 9-step conv history is NOT advanced by
+// this window's columns: each thread first commits the accepted prefix of the previous window (n = step
+// word 2 columns whose conv inputs sit in `store`), then computes this window's columns from
+// [history | x_0 .. x_cols-1] and leaves its own conv inputs in `store` for the next commit.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    U32Buf step;   // u32[2] = columns of the previous window to commit (0..4)
+    F32Buf key;    // f32[cols][8192] = W_key · emb
+    F32Buf value;  // f32[cols][2048] = W_value · emb (shared by the streams)
+    F32Buf res;    // f32[cols][8192] in/out
+    F32Buf nk;     // f32[8192]
+    F32Buf nq;
+    F32Buf nc;
+    F16Buf cw;     // f16[4 × 8192], w[k + 4c]
+    F32Buf win;    // f32[9 × 8192] history of the committed sequence, oldest first
+    F32Buf store;  // f32[4][8192] conv inputs, in = previous window, out = this window
+    float eps;
+    uint cols;
+} p;
+shared float part[8];
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) part[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += part[i];
+    return t;
+}
+void main() {
+    uint base = gl_WorkGroupID.x * 2048u, t = gl_LocalInvocationIndex;
+    uint n = min(p.step.v[2], 4u);
+    precise float xs[4][8], vs[4][8];
+    for (uint col = 0u; col < p.cols; col++) {
+        precise float kv[8], qv[8], vv[8];
+        precise float sk = 0.0, sq = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint i = t + 256u * j;
+            kv[j] = p.key.v[8192u * col + base + i]; qv[j] = p.res.v[8192u * col + base + i];
+            vv[j] = p.value.v[2048u * col + i];
+            sk += kv[j] * kv[j]; sq += qv[j] * qv[j];
+        }
+        precise float rk = 1.0 / sqrt(wg_sum(sk) / 2048.0 + p.eps);
+        precise float rq = 1.0 / sqrt(wg_sum(sq) / 2048.0 + p.eps);
+        precise float d = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint i = base + t + 256u * j;
+            d += (kv[j] * rk * p.nk.v[i]) * (qv[j] * rq * p.nq.v[i]);
+        }
+        precise float sc = wg_sum(d) / sqrt(2048.0);
+        precise float sg = sc > 0.0 ? 1.0 : (sc < 0.0 ? -1.0 : 0.0);
+        precise float g = 1.0 / (1.0 + exp(-(sg * sqrt(max(abs(sc), 1e-6)))));
+        precise float sgv = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) { vv[j] *= g; sgv += vv[j] * vv[j]; }
+        precise float rg = 1.0 / sqrt(wg_sum(sgv) / 2048.0 + p.eps);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            vs[col][j] = vv[j];
+            xs[col][j] = vv[j] * rg * p.nc.v[base + t + 256u * j];
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint c = base + t + 256u * j;
+        precise float h[13], s[13];
+        [[unroll]] for (uint k = 0u; k < 9u; k++) h[k] = p.win.v[k * 8192u + c];
+        for (uint i = 0u; i < 4u; i++) h[9u + i] = i < n ? p.store.v[8192u * i + c] : 0.0;
+        for (uint k = 0u; k < 9u; k++) s[k] = h[n + k];
+        if (n > 0u)
+            for (uint k = 0u; k < 9u; k++) p.win.v[k * 8192u + c] = s[k];
+        for (uint i = 0u; i < 4u; i++) {
+            s[9u + i] = 0.0;
+            if (i < p.cols) {
+                s[9u + i] = xs[i][j];
+                p.store.v[8192u * i + c] = xs[i][j];
+            }
+        }
+        for (uint col = 0u; col < p.cols; col++) {
+            precise float y = float(p.cw.v[4u * c]) * s[col] + float(p.cw.v[4u * c + 1u]) * s[col + 3u]
+                    + float(p.cw.v[4u * c + 2u]) * s[col + 6u] + float(p.cw.v[4u * c + 3u]) * s[col + 9u];
+            precise float conv = y / (1.0 + exp(-y));
+            p.res.v[8192u * col + c] += vs[col][j] + conv;
+        }
+    }
+}

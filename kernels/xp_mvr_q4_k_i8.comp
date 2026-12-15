@@ -1,0 +1,46 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Experiment (TODO K9, 2026-12-08): mvr_q4_k.comp (routed experts, down; one column) with int8
+// activations and integer dot products — every lane quantises its 32 activations once (one scale per
+// lane, max |x| / 127) and the row loop takes one `dotPacked4x8EXT` (u8 quants × i8 activations) per
+// word instead of four conversions and a float dot. A number-format change: nothing in the engine uses
+// it; `--test int8dot` measures its time and its error.
+#extension GL_EXT_integer_dot_product : require
+#define Q4_I8 1
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "wbuf.glsl"
+#include "kquant.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(constant_id = 0) const uint NCOL = 1u;
+// Quants to floats (TODO K10): 1 = mask the four nibbles of a word at once and convert each byte (one
+// instruction per weight), 0 = extract each nibble, then convert (two). The same values: the same bits.
+layout(constant_id = 1) const uint Q4B = 1u;
+const uint AHEAD = 0u;   // the walk's load-ahead form (TODO K11) is not built for the int8 experiment
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t w;        // address of row 0
+    uint64_t x;        // f32[K], 16-byte aligned
+    uint64_t y;        // f32[rows]
+    uint row_bytes;
+    uint units;        // unused
+    uint rows;
+    uint x_div;        // slots per input step: slot b reads x + (b / x_div) · x_stride (0 means 1)
+    uint64_t ids;      // u32[slots] expert ids, or 0
+    uint64_t w_stride; // bytes between matrices
+    uint x_stride;     // floats between slot inputs (0 = shared input)
+    uint y_stride;     // floats between slot outputs
+    uint x_col;        // floats between column inputs
+    uint y_col;        // floats between column outputs
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+#include "expert_slots.glsl"
+#define H 1u
+#define WALK walk1
+#include "mvr_q4_k_walk.glsl"
+void main() {
+    uint b = gl_WorkGroupID.y;
+    uint e = p.ids != 0ul ? U32Buf(p.ids).v[b] : b;
+    walk1(e, b, b);
+}

@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Prefill MoE (TODO 7.3): the experts' inputs in expert order as f16 tiles. Pair q takes the activations of
+// token slot_of_pair[q] / 8 (zeros for padding pairs); layout as pack16: [pair tile of 64][K / 16][pair][16].
+// Thread = one (pair, group of 16 columns).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t x;          // f32[T][stride]
+    U32Buf slot_of_pair;
+    D128 dst;
+    D128 lo;             // lo tiles (inc/f16split.glsl), or 0
+    uint stride;
+    uint pairs;          // multiple of 64
+    uint kg;
+    uint pad;
+} p;
+#include "f16split.glsl"
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint q = idx / p.kg, g = idx % p.kg;
+    if (q >= p.pairs) return;
+    uint slot = p.slot_of_pair.v[q];
+    vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0), d = vec4(0.0);
+    if (slot != 0xFFFFFFFFu) {
+        XV4 x = XV4(p.x + uint64_t(slot >> 3) * uint64_t(4u * p.stride));
+        a = x.v[4u * g]; b = x.v[4u * g + 1u]; c = x.v[4u * g + 2u]; d = x.v[4u * g + 3u];
+    }
+    uint e = ((q >> 6) * p.kg + g) * 64u + (q & 63u);
+    vec2 v[8] = vec2[8](a.xy, a.zw, b.xy, b.zw, c.xy, c.zw, d.xy, d.zw);
+    bool sp = uint64_t(p.lo) != 0ul;
+    uint hb[8], lb[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        vec2 hs = sp ? split_hi(v[i]) : v[i];
+        hb[i] = h2(hs);
+        lb[i] = lo2(v[i], hs);
+    }
+    p.dst.v[2u * e] = uvec4(hb[0], hb[1], hb[2], hb[3]);
+    p.dst.v[2u * e + 1u] = uvec4(hb[4], hb[5], hb[6], hb[7]);
+    if (sp) {
+        p.lo.v[2u * e] = uvec4(lb[0], lb[1], lb[2], lb[3]);
+        p.lo.v[2u * e + 1u] = uvec4(lb[4], lb[5], lb[6], lb[7]);
+    }
+}

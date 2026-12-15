@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Draft-head shortlist (TODO 6.2): copies quantised rows of the LM head into the short head, bit for bit.
+// Workgroup g handles slot = first + g: dst row `slot` = src row map[slot]; rows are `words` u32 each.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t src;   // LM head (rows of `words` u32)
+    uint64_t dst;   // short head
+    U32Buf map;     // u32[capacity]: slot -> token id
+    uint first;
+    uint words;
+} p;
+void main() {
+    uint slot = p.first + gl_WorkGroupID.x;
+    U32Buf s = U32Buf(p.src + uint64_t(p.map.v[slot]) * uint64_t(p.words) * 4ul);
+    U32Buf d = U32Buf(p.dst + uint64_t(slot) * uint64_t(p.words) * 4ul);
+    for (uint i = gl_LocalInvocationIndex; i < p.words; i += 64u) d.v[i] = s.v[i];
+}

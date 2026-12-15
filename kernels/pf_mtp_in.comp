@@ -1,0 +1,54 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Batched MTP input. Each token contributes four consecutive GEMM rows, one
+// per stream. Write the normalized embedding and previous hidden state in
+// split FP16 tile order so the product can read them without a packing pass.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer H16 { float16_t v[]; };
+layout(push_constant, scalar) uniform P {
+    U32Buf tok;
+    U8Buf emb;
+    F32Buf enorm;
+    F32Buf hnorm;
+    F32Buf h;
+    H16 cat;
+    float eps;
+    uint pad;
+    F32Buf first_h;
+    H16 cat_lo;
+} p;
+#include "mtp_input.glsl"
+void main() {
+    uint s = gl_WorkGroupID.x, token = gl_WorkGroupID.y, t = gl_LocalInvocationIndex;
+    uint64_t row = uint64_t(p.emb) + uint64_t(p.tok.v[token]) * 1408ul;
+    F32Buf h = token == 0u ? p.first_h : F32Buf(uint64_t(p.h) + uint64_t(token - 1u) * 32768ul);
+    float e[8], hv[8];
+    float se = 0.0, sh = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = t + 256u * j;
+        e[j] = q5k(row, i);
+        hv[j] = h.v[2048u * s + i];
+        se += e[j] * e[j];
+        sh += hv[j] * hv[j];
+    }
+    float re = 1.0 / sqrt(wg_sum(se) / 2048.0 + p.eps);
+    float rh = 1.0 / sqrt(wg_sum(sh) / 2048.0 + p.eps);
+    bool split = uint64_t(p.cat_lo) != 0ul;
+    uint stream = 4u * token + s;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = t + 256u * j;
+        vec2 v = vec2(e[j] * re * p.enorm.v[i], hv[j] * rh * p.hnorm.v[2048u * s + i]);
+        uint at = ((stream / 64u) * 256u + i / 16u) * 1024u + (stream % 64u) * 16u + i % 16u;
+        uint rhs = at + 128u * 1024u;
+        vec2 hi = split ? split_hi(v) : v;
+        precise vec2 low = (v - hi) * LO_SCALE;
+        p.cat.v[at] = float16_t(hi.x);
+        p.cat.v[rhs] = float16_t(hi.y);
+        if (split) {
+            p.cat_lo.v[at] = float16_t(low.x);
+            p.cat_lo.v[rhs] = float16_t(low.y);
+        }
+    }
+}

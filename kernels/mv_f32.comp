@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y = W x for F32 weights; decoder in inc/unit_f32.glsl.
+#include "common.glsl"
+#include "matvec.glsl"
+#include "unit_f32.glsl"

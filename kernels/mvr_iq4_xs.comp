@@ -1,0 +1,89 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// y = W x for IQ4_XS weights with K = 2048, activations in registers (TODO 5.5, 2026-12-06). Same arguments
+// and slot / column conventions as inc/matvec.glsl. There a lane walks along K and loads 64 B of activations
+// from memory per 8 B of weights (4-bit weights: the activations are 8× the weight bytes), which is why
+// the routed experts ran at 470–575 GB/s. Here a lane owns one sub-block (32 columns of K) of a row, keeps
+// its 32 activations of every column in registers and walks down the rows:
+//   IQ4_XS super-block {f16 d; u16 scales_h; u8 scales_l[4]; u8 qs[128]} = 136 B per 256 weights; sub-block
+//   ib: qs[16 ib .. 16 ib + 16], low nibbles = elements 32 ib + 0..15, high nibbles = 32 ib + 16..31;
+//   weight = d · (ls − 32) · KV[nibble].
+//   workgroup (g, slot): rows [g · RPG, (g + 1) · RPG) of the slot's matrix; lane t: sub-block t % 64 of the
+//   row (64 lanes = 2 waves per row), row stream t / 64 (4 streams: rows g · RPG + stream + 4 i).
+// A wave reduces its 32 sub-block dots per row with xor shuffles into shared memory; at the end one lane
+// per row adds the two halves. Each sub-block is loaded and decoded once and dotted with every column.
+// Window columns (NCOL > 1, TODO K3): the workgroup of the first slot that holds an expert serves every
+// column that picked it (inc/expert_slots.glsl). The row walk exists for one and for two columns
+// (inc/mvr_iq4_xs_walk.glsl) and main picks by the hit count: 1 → one column, 2 → two at once, 3 → two
+// and then one, 4 → two and two. A second pass reads the workgroup's rows again (from cache); more than
+// two columns at once would take the registers of every workgroup's waves (12 waves per SIMD at two).
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define ITER_MAX 32u
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(constant_id = 0) const uint NCOL = 1u;
+// Codebook lookup (TODO K10): 0 = the constant array `KV` (the compiler puts it in memory: one vector
+// memory load per weight), 1 = `KV` in workgroup-shared memory, 2 = a shared table of the 256 bytes of
+// `qs`, one lookup giving the values of both nibbles (fewer instructions, slower than 1 in the chains).
+// The same floats in every form: the same bits. The engine passes 1 (`MVR_LUT`).
+layout(constant_id = 1) const uint LUT = 1u;
+// Rows of a stream whose weights are loaded together (TODO K11): 0 = a row's two loads when the row is
+// computed (the form before), 2 or 4. See inc/mvr_iq4_xs_walk.glsl.
+layout(constant_id = 2) const uint AHEAD = 0u;
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t w;        // address of row 0
+    uint64_t x;        // f32[K], 16-byte aligned
+    uint64_t y;        // f32[rows]
+    uint row_bytes;
+    uint units;        // unused
+    uint rows;
+    uint x_div;        // slots per input step: slot b reads x + (b / x_div) · x_stride (0 means 1)
+    uint64_t ids;      // u32[slots] expert ids, or 0
+    uint64_t w_stride; // bytes between matrices
+    uint x_stride;     // floats between slot inputs (0 = shared input)
+    uint y_stride;     // floats between slot outputs
+    uint x_col;        // floats between column inputs
+    uint y_col;        // floats between column outputs
+} p;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer W32 { uint v[]; };
+const float KV[16] = float[16](-127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.);
+shared float pw[(NCOL > 1u ? 2u : 1u) * ITER_MAX * 8];
+shared vec2 lut2[LUT == 2u ? 256u : 1u];
+shared float lut1[LUT == 1u ? 16u : 1u];
+#include "expert_slots.glsl"
+#define H 1u
+#define WALK walk1
+#include "mvr_iq4_xs_walk.glsl"
+#undef H
+#undef WALK
+#define H 2u
+#define WALK walk2
+#include "mvr_iq4_xs_walk.glsl"
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    if (LUT == 2u) {                                  // 256 threads, one entry each
+        lut2[t] = vec2(KV[t & 15u], KV[t >> 4]);
+        barrier();
+    } else if (LUT == 1u) {
+        if (t < 16u) lut1[t] = KV[t];
+        barrier();
+    }
+    uint b = gl_WorkGroupID.y;
+    uint e = p.ids != 0ul ? U32Buf(p.ids).v[b] : b;
+    uint slots[4];
+    uint hits = collect_slots(b, e, slots);
+    if (hits == 0u) return;
+    if (NCOL == 1u || hits == 1u) {
+        walk1(e, slots[0], slots[0]);
+        return;
+    }
+    walk2(e, slots[0], slots[1]);
+    if (NCOL >= 3u && hits >= 3u) {
+        barrier();                                    // the first pass's joins have read `pw`
+        if (NCOL >= 4u && hits >= 4u) walk2(e, slots[2], slots[3]);
+        else walk1(e, slots[2], slots[2]);
+    }
+}

@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// out[i] = sum_n wts[n] ys[n][i] + sigmoid(sg) sh[i],  i < 2048 (8 workgroups of 256).
+// Workgroup y = column c of a verify window (TODO 6.3): ys [c][8][2048], wts [c][8], sh [c][2048], sg [c],
+// out [c][2048], columns back to back.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf ys;   // f32[8 × 2048] routed expert outputs, slot-major
+    F32Buf wts;  // f32[8]
+    F32Buf sh;   // f32[2048] shared expert output
+    F32Buf sg;   // f32[1] shared expert gate logit
+    F32Buf outv; // f32[2048]
+    uint sg_stride; // floats between the columns' gate logits
+    uint pad;
+    U32Buf map;     // u32[8 per column]: where slot 8c + n lives in ys (prefill: expert order), or 0 = in place
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    float acc = 0.0;
+    [[unroll]] for (uint n = 0u; n < 8u; n++) {
+        uint slot = 8u * c + n;
+        if (uint64_t(p.map) != 0ul) slot = p.map.v[slot];
+        acc += p.wts.v[8u * c + n] * p.ys.v[slot * 2048u + i];
+    }
+    float g = 1.0 / (1.0 + exp(-p.sg.v[c * p.sg_stride]));
+    p.outv.v[2048u * c + i] = acc + p.sh.v[2048u * c + i] * g;
+}

@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Body: inc/sample_topk_body.glsl (shared with sample_topk_sel.comp, TODO H3).
+#include "sample_topk_body.glsl"

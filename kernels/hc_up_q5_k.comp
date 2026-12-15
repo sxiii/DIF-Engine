@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Fused HC mixer part B, Q5_K up weights (inc/hc_up.glsl).
+#include "common.glsl"
+#include "hc_up.glsl"
+#include "unit_q5_k.glsl"

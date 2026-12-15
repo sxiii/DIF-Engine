@@ -1,0 +1,12 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// After the down(+inject) projection: lo[i] = silu(li[i] / 4) for i < 256; inj[j] = li[256 + j] / 4 for j < n_inj.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { F32Buf li; F32Buf lo; F32Buf inj; uint n_inj; uint pad; } p;
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    float v = p.li.v[i] * 0.25;
+    p.lo.v[i] = v / (1.0 + exp(-v));
+    if (i < p.n_inj) p.inj.v[i] = p.li.v[256u + i] * 0.25;
+}

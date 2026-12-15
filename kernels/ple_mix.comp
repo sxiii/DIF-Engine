@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// PLE injection at the top of layer 1 (research/01 §3.3), per stream s (one workgroup of 256 each):
+//   k = rms(key[s]) · nk[s];  q = rms(res[s]) · nq[s];  sc = k·q / sqrt(2048)
+//   g = sigmoid(sign(sc) · sqrt(max(|sc|, 1e-6)));  gated = value · g;  x = rms(gated) · nc[s]
+//   conv[c] = silu(Σ_k w[k + 4c] · seq[t - 3(3 - k)][c]) over the 9-step history window + x
+//   res[s] += gated + conv;  window shifts by one (in place, each thread owns its channels)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P {
+    F32Buf key;    // f32[8192] = W_key · emb
+    F32Buf value;  // f32[2048] = W_value · emb (shared by the streams)
+    F32Buf res;    // f32[8192] in/out
+    F32Buf nk;     // f32[8192]
+    F32Buf nq;
+    F32Buf nc;
+    F16Buf cw;     // f16[4 × 8192], w[k + 4c]
+    F32Buf win;    // f32[9 × 8192] history, oldest first
+    float eps;
+    uint pad;
+} p;
+shared float part[8];
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) part[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += part[i];
+    return t;
+}
+void main() {
+    uint base = gl_WorkGroupID.x * 2048u, t = gl_LocalInvocationIndex;
+    precise float kv[8], qv[8], vv[8];
+    precise float sk = 0.0, sq = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = t + 256u * j;
+        kv[j] = p.key.v[base + i]; qv[j] = p.res.v[base + i]; vv[j] = p.value.v[i];
+        sk += kv[j] * kv[j]; sq += qv[j] * qv[j];
+    }
+    precise float rk = 1.0 / sqrt(wg_sum(sk) / 2048.0 + p.eps);
+    precise float rq = 1.0 / sqrt(wg_sum(sq) / 2048.0 + p.eps);
+    precise float d = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = base + t + 256u * j;
+        d += (kv[j] * rk * p.nk.v[i]) * (qv[j] * rq * p.nq.v[i]);
+    }
+    precise float sc = wg_sum(d) / sqrt(2048.0);
+    precise float sg = sc > 0.0 ? 1.0 : (sc < 0.0 ? -1.0 : 0.0);
+    precise float g = 1.0 / (1.0 + exp(-(sg * sqrt(max(abs(sc), 1e-6)))));
+    precise float sgv = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) { vv[j] *= g; sgv += vv[j] * vv[j]; }
+    precise float rg = 1.0 / sqrt(wg_sum(sgv) / 2048.0 + p.eps);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint c = base + t + 256u * j;
+        precise float x = vv[j] * rg * p.nc.v[c];
+        precise float h[9];
+        [[unroll]] for (uint k = 0u; k < 9u; k++) h[k] = p.win.v[k * 8192u + c];
+        precise float y = float(p.cw.v[4u * c]) * h[0] + float(p.cw.v[4u * c + 1u]) * h[3]
+                + float(p.cw.v[4u * c + 2u]) * h[6] + float(p.cw.v[4u * c + 3u]) * x;
+        precise float conv = y / (1.0 + exp(-y));
+        [[unroll]] for (uint k = 0u; k < 8u; k++) p.win.v[k * 8192u + c] = h[k + 1u];
+        p.win.v[8u * 8192u + c] = x;
+        p.res.v[c] += vv[j] + conv;
+    }
+}

@@ -1,0 +1,18 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Bandwidth check: XOR-reduce a large buffer (uvec4 loads, grid-stride).
+#include "common.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf { uvec4 v[]; };
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform P { V4Buf src; U32Buf dst; uint n16; } p;
+void main() {
+    uint stride = gl_NumWorkGroups.x * 256u;
+    uint i = gl_GlobalInvocationID.x;
+    uint acc = 0u;
+    for (; i + 3u * stride < p.n16; i += 4u * stride) {
+        uvec4 x = p.src.v[i] ^ p.src.v[i + stride] ^ p.src.v[i + 2u * stride] ^ p.src.v[i + 3u * stride];
+        acc ^= x.x ^ x.y ^ x.z ^ x.w;
+    }
+    for (; i < p.n16; i += stride) { uvec4 x = p.src.v[i]; acc ^= x.x ^ x.y ^ x.z ^ x.w; }
+    if (acc == 0x12345678u) p.dst.v[gl_WorkGroupID.x] = acc;
+}

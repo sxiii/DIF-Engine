@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Sub-block means of the expert GEMM's activations for the two-product path (inc/gemm_expi.glsl, TODO X1):
+//   dst[pair][b][j] = (Σ of the 32 activations x[pair][256 b + 32 j ..]) / 32   for j < 8, as f16 hi part,
+//   dst[pair][b][8 + j] = its lo part (inc/f16split.glsl).
+// The mean keeps the value inside the range of the activations themselves (a sum of 32 could leave f16).
+// Thread = one (pair, b, j); the sum has a fixed order.
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    uint64_t x;      // f32[pair][stride], 16-byte aligned
+    F16Buf dst;      // f16[pair][nb][16]
+    uint stride;     // floats per pair, a multiple of 4
+    uint pairs;
+    uint nb;         // super-blocks of 256 columns
+    uint pad;
+} p;
+#include "f16split.glsl"
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint j = idx & 7u, b = (idx >> 3) % p.nb, pair = (idx >> 3) / p.nb;
+    if (pair >= p.pairs) return;
+    XV4 x = XV4(p.x + uint64_t(pair) * uint64_t(4u * p.stride) + uint64_t(4u * (256u * b + 32u * j)));
+    precise vec4 s = x.v[0];
+    [[unroll]] for (uint i = 1u; i < 8u; i++) s += x.v[i];
+    precise float t = (s.x + s.y) + (s.z + s.w);
+    vec2 v = vec2(t * (1.0 / 32.0), 0.0);
+    vec2 hs = split_hi(v);
+    precise vec2 r = v - hs;
+    uint o = (pair * p.nb + b) * 16u + j;
+    p.dst.v[o] = f16vec2(hs).x;
+    p.dst.v[o + 8u] = f16vec2(r * LO_SCALE).x;
+}

@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Vision tower (TODO V5): bias, tanh GELU and the f16 pack for the next GEMM.
+//   y = gelu(c[n][k] + bias[k]),  gelu(x) = x / 2 · (1 + tanh(sqrt(2 / pi) · x · (1 + 0.044715 x²)))
+//   dst = y as f16 tiles (pack16's layout), K = 16 · kg.  Thread = one (token, column group), in destination
+//   order. Tokens in [n, n_pad) are zero.
+#include "common.glsl"
+#include "f16split.glsl"
+layout(local_size_x = 256) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) writeonly buffer D128 { uvec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    F32Buf c;        // f32 [n][c_stride]
+    F32Buf bias;     // f32 [16 kg]
+    D128 dst;
+    uint n;
+    uint n_pad;      // multiple of 64
+    uint kg;
+    uint c_stride;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint g = (idx >> 6) % p.kg, n = ((idx >> 6) / p.kg) * 64u + (idx & 63u);
+    if (n >= p.n_pad) return;
+    float v[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        v[i] = 0.0;
+        if (n < p.n) {
+            float x = p.c.v[n * p.c_stride + 16u * g + i] + p.bias.v[16u * g + i];
+            v[i] = 0.5 * x * (1.0 + tanh(0.7978845608028654 * x * (1.0 + 0.044715 * x * x)));
+        }
+    }
+    uint e = ((n >> 6) * p.kg + g) * 64u + (n & 63u);
+    p.dst.v[2u * e] = uvec4(h2(vec2(v[0], v[1])), h2(vec2(v[2], v[3])), h2(vec2(v[4], v[5])), h2(vec2(v[6], v[7])));
+    p.dst.v[2u * e + 1u] = uvec4(h2(vec2(v[8], v[9])), h2(vec2(v[10], v[11])), h2(vec2(v[12], v[13])), h2(vec2(v[14], v[15])));
+}

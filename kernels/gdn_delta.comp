@@ -1,0 +1,41 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// GDN gated delta rule, one token, state in place. Grid (4, 32): y = value head j (32), x = block of 32 rows.
+// 128 threads = 4 waves × 8 rows; a row r of S_j (128 floats over the key dim i) is spread over 32 lanes × vec4.
+// State layout (llama.cpp): S[i + 128 r + 16384 j] = S_j[i][r]. Value head j uses key head h = j % 16.
+//   beta = sigmoid(ba[j]);  g = softplus(ba[32 + j] + dt_bias[j]) · a[j];  decay = exp(g)
+//   s = decay · S_r;  d = (v_r − s·k) · beta;  S_r = s + k d;  o_r = (S_r · q) / sqrt(128)
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 128) in;
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer V4Buf { vec4 v[]; };
+layout(push_constant, scalar) uniform P {
+    V4Buf s;       // f32[32 × 128 × 128]
+    V4Buf qkv;     // f32[8192] conv output: q | k | v
+    F32Buf ba;     // f32[64] beta logits | alpha logits
+    F32Buf dt_bias;// f32[32]
+    F32Buf a;      // f32[32]
+    F32Buf o;      // f32[4096]
+} p;
+void main() {
+    uint j = gl_WorkGroupID.y, h = j % 16u, lane = gl_SubgroupInvocationID;
+    float beta = 1.0 / (1.0 + exp(-p.ba.v[j]));
+    precise float sx = p.ba.v[32u + j] + p.dt_bias.v[j];
+    precise float sp = sx > 20.0 ? sx : log(1.0 + exp(sx));
+    float decay = exp(sp * p.a.v[j]);
+    vec4 q = p.qkv.v[h * 32u + lane];
+    vec4 k = p.qkv.v[512u + h * 32u + lane];
+    F32Buf vv = F32Buf(uint64_t(p.qkv) + 4096u * 4u);
+    uint r0 = gl_WorkGroupID.x * 32u + gl_SubgroupID * 8u;
+    [[unroll]] for (uint rr = 0u; rr < 8u; rr++) {
+        uint r = r0 + rr;
+        uint idx = (j * 128u + r) * 32u + lane;
+        vec4 s = p.s.v[idx] * decay;
+        float kv = subgroupAdd(dot(s, k));
+        float d = (vv.v[j * 128u + r] - kv) * beta;
+        s += k * d;
+        p.s.v[idx] = s;
+        float o = subgroupAdd(dot(s, q));
+        if (lane == 0u) p.o.v[j * 128u + r] = o * (1.0 / sqrt(128.0));
+    }
+}
