@@ -19,6 +19,27 @@ llama.cpp diffusion baseline on the same hardware/prompt: **71 tok/s @512** → 
 
 Numerics are validated stage-by-stage against a CPU reference (`ref-dream.py`, itself checked vs HF transformers): all intermediate L2 norms match within 0.3–0.4%, top-logit parity exact.
 
+## Public comparison (surveyed 2026-12)
+
+No public report of Dream/Dream-Coder 7B running on RDNA3 was found; the only same-card
+reference is the llama.cpp diffusion baseline measured locally. Published dLLM speed work
+(Fast-dLLM, d3LLM) lives on NVIDIA datacenter GPUs and mostly changes the *algorithm*
+(KV cache, parallel decoding, distillation), not the GPU kernels.
+
+| engine / method | model | hardware | tok/s | notes |
+|---|---|---|---|---|
+| **DIF-Engine (this repo)** | Dream-Coder 7B, Q4_K_M tiles | RX 7900 XTX (Vulkan/radv) | **111.1** @512/32 steps · 74.9 @64 · 145.2 @64+fill4 · 204+ @16 steps | quality-verified vs CPU/HF reference |
+| llama.cpp diffusion merge | same model, same card | RX 7900 XTX (Vulkan) | 71 @512/32 steps | local baseline → this engine is 1.56× |
+| Fast-dLLM, vanilla Dream | Dream-Base 7B (bf16, HF pipeline) | A100 80GB | 7.7–9.1 | unoptimized reference pipeline (arXiv 2505.22618, Tab. 2) |
+| Fast-dLLM (+cache+parallel) | Dream-Base 7B | A100 80GB | 42.9–48.2 (5.3–5.6×) | algorithmic speedups, NVIDIA |
+| d3LLM-Dream (distilled) | retrained 7B diffusion model | H100 / A100 | 235.3 / 128.2 | different weights + quality trade-off; vLLM/SGLang |
+| codegen study | Dream-Coder-v0-Instruct-7B | NVIDIA (unspecified) | 24.4 @256 steps | stock pipeline (arXiv 2511.x, "Diffusion LLMs in Code Generation") |
+
+Caveats: hardware, quantization, step counts and generation lengths differ across rows —
+only the first two rows are directly comparable. Fast-dLLM's KV-cache/parallel-decoding
+tricks don't transfer trivially to bidirectional diffusion with remasking (committed-KV
+invalidation), which is why this engine optimizes the dense-forward path instead.
+
 ## How it works
 
 Diffusion LLM decoding: start from prompt + mask tokens, run the full bidirectional transformer, fill the highest-confidence masked positions (Dream logit shift: the token at `pos` is predicted from hidden state `pos-1`), repeat for N steps. Each step is one dense forward over the whole padded sequence — so the engine is a **prefill-style batched GEMM pipeline**, not incremental decode.
