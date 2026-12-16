@@ -555,7 +555,18 @@ impl<'g> Engine<'g> {
         } else {
             0
         };
-        let need = 4 * vocab * h + cfg.n_layers as u64 * layer + scratch + kvc_bytes + blk_bytes + (16 << 20);
+        // the full logits buffer [n_pad][vocab] f32 — was missing from `need`, which let
+        // --max-len 4096 pass the budget check and then panic on the per-buffer cap
+        let logits_bytes = n_pad as u64 * vocab * 4;
+        if logits_bytes > gpu::ARENA_MAX {
+            return Err(gpu_err(format!(
+                "max-len {n}: logits buffer {:.1} GiB exceeds the {:.0} GiB single-allocation cap — \
+                 use a smaller --max-len (block mode still caps at the same buffer)",
+                logits_bytes as f64 / (1i64 << 30) as f64,
+                gpu::ARENA_MAX as f64 / (1i64 << 30) as f64
+            )));
+        }
+        let need = 4 * vocab * h + cfg.n_layers as u64 * layer + scratch + kvc_bytes + blk_bytes + logits_bytes + (16 << 20);
         let budget = gpu.budget(Heap::Device)?;
         if need + (256 << 20) > budget.free() {
             return Err(gpu::Error::OutOfBudget {

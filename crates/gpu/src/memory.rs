@@ -234,8 +234,10 @@ pub struct Held {
     pub peak: u64,
 }
 
-/// Largest single allocation we make (the device limit is 0xfffffffc).
-pub const ARENA_MAX: u64 = 2 << 30;
+/// Largest single allocation we make (the device limit is 0xfffffffc). 3 GiB covers
+/// the full-path logits buffer up to ~5400 rows (vocab*4 B/row); beyond that the
+/// engine refuses with a clear error instead of a dedicated-allocation panic.
+pub const ARENA_MAX: u64 = 3 << 30;
 /// Device-heap budget that [`Gpu::buffer`] leaves free: room for the desktop to grow while we run.
 pub const DEVICE_KEEP: u64 = 256 << 20;
 /// Alignment of every sub-allocation.

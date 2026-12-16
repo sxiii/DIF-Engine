@@ -332,7 +332,7 @@ fn run_generation(
         let mut prev_src: Vec<f32> = if pl >= b { eng.logits(pl - 1) } else { Vec::new() };
         let mut lo = (pl / b) * b;
         while lo < n && remaining > 0 {
-            let mut bmask: Vec<usize> =
+            let bmask: Vec<usize> =
                 mask_pos.iter().copied().filter(|p| (lo..lo + b).contains(p)).collect();
             if !bmask.is_empty() {
                 for step in 0..o.steps {
