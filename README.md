@@ -2,7 +2,7 @@
 
 Super-fast custom inference engine for **text diffusion LLMs** — currently [Dream-Coder-7B](https://huggingface.co/stepfun-ai) (Qwen2-7B body, bidirectional attention, iterative denoising with mask tokens) — written in Rust on top of raw **Vulkan compute** (no llama.cpp, no MolMoFlow, no SYCL).
 
-Target hardware: **AMD Radeon RX 7900 XTX** (gfx1100, Mesa radv). The GPU layer reuses the Vulkan compute plumbing of [MAD-Engine](https://github.com/lilvane/MAD-Engine)'s `gpu` crate (ash + push-constant BDA, GLSL→SPIR-V at build time).
+Target hardware: **AMD Radeon RX 7900 XTX** (gfx1100, Mesa radv).
 
 ## Benchmarks (all verified, RDNA3 / radv Mesa 27)
 
