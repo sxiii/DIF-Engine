@@ -161,7 +161,10 @@ fn main() {
         // engine reads DIF_BLOCK to record block-forward variants
         unsafe { std::env::set_var("DIF_BLOCK", o.blocks.to_string()) };
     }
-    let eng = engine::Engine::new(&gpu, &tok_path, o.max_len).expect("engine");
+    let eng = engine::Engine::new(&gpu, &tok_path, o.max_len).unwrap_or_else(|e| {
+        eprintln!("engine: {e}");
+        std::process::exit(1);
+    });
     eprintln!(
         "engine ready in {:.1}s (n={}, padded {}) — serving on http://{}:{}",
         t0.elapsed().as_secs_f64(),

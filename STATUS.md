@@ -537,3 +537,20 @@ block-forward ≈ GEMM@512 (~120ms) + attn 512q×2048k (~70ms) + logits ~15ms �
 - Грабли блочного режима для Goose: dif-server --blocks требует temp<=0 (иначе 400) —
   если провайдер шлёт temperature, выставлять 0; для чата пробовать Instruct GGUF
   (models/Dream-Coder-v0-Instruct-7B.i1-Q4_K_M.gguf) — база вырождается в повторы.
+
+## Run #28 (2026-12-16): @4096 device-lost SOLVED — external VRAM overcommit, engine innocent
+- Isolation run `DIF_TIME=1 dif-gpu --max-len 4096 --blocks 512`: **forward 0 (full 4096-token
+  prefill) COMPLETED** (2046 ms wall, fence signaled) — crash hit the *second* forward, replaying
+  the identical recording. A deterministic compute bug cannot do that; resource-state dependence can.
+- Meanwhile the box's other resident LLM (qwen4 backend) was loading ~25 GB of weights onto the same
+  card (sysfs: 25.14/25.75 GB VRAM used). Kernel evicted dif-gpu's BOs to GTT mid-run (GTT 10.5 GB);
+  the eviction storm on the second forward's weight re-faults tripped radv hard recovery.
+  This also explains run #27's dif-server prefill crash (identical signature).
+- The VRAM precheck works: with the card full, dif-gpu now fails fast
+  `OutOfBudget { need: 20.06 GiB, free: 0.73 GiB }` instead of bricking the context.
+  `examples/budget` (new) prints heap size / radv budget / kernel-free without allocating.
+- Fix shipped: dif-gpu + dif-server print the engine error in human-readable GiB and exit(1)
+  instead of panicking with raw Debug bytes.
+- UNTESTED: the 4096 path under free VRAM (prefill proved fine once; block forwards @4096 cache
+  still never ran to completion). Next: run dif-server --max-len 4096 --blocks 512 --steps 16
+  with >= 21 GiB free (other LLM idle), then Goose request with temperature=0.

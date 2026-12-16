@@ -95,7 +95,10 @@ fn main() {
     let gpu = gpu::Gpu::new().expect("gpu");
     eprintln!("gpu: {}", gpu.name);
     let t0 = Instant::now();
-    let eng = engine::Engine::new(&gpu, &model, params.max_len).expect("engine");
+    let eng = engine::Engine::new(&gpu, &model, params.max_len).unwrap_or_else(|e| {
+        eprintln!("engine: {e}");
+        std::process::exit(1);
+    });
     eprintln!(
         "engine ready in {:.1}s (n={}, padded {})",
         t0.elapsed().as_secs_f64(),

@@ -120,3 +120,10 @@ final/logits ~20ms.
   max(block_b, ...) с гейтом). Аккуратно.
 - Запасной конфиг, если 4096 не влезает: --max-len 2048 --blocks 512 (verified, пик
   18.6 GiB в run #26) — для Goose-сессий до ~2K промпта.
+
+## Run #28 verdict (@4096)
+- [x] Device-lost diagnosed: external VRAM overcommit (qwen4 backend sharing the card), NOT an engine bug.
+      Evidence: forward 0 completed; crash on identical forward 1; fail-fast OutOfBudget with full card.
+- [ ] Re-verify when card is free (>=21 GiB): dif-server --max-len 4096 --blocks 512 --steps 16,
+      then Goose chat request at temperature=0. Block forwards @4096 still untested end-to-end.
+- [ ] If it still dies with a truly free card: DIF_ENG_DEBUG=1 dif-gpu --max-len 4096 (last-kernel trace).
