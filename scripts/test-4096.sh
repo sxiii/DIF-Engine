@@ -28,3 +28,19 @@ echo "prompt bytes: $(wc -c < /tmp/dif_long_prompt.txt)"
   -p "$(cat /tmp/dif_long_prompt.txt)" \
   --steps 4 --temp 0 --max-len 4096 --blocks 512
 echo "Stage B exit: $?"
+
+echo
+echo "=== Stage C: DIF_CHUNKED (per-layer command buffers), five forwards @4096 ==="
+DIF_CHUNKED=1 DIF_TIME=1 ./target/release/dif-gpu \
+  --model "$MODEL" \
+  -p 'Write a detailed tutorial about Vulkan compute shaders.' \
+  --steps 16 --temp 0 --max-len 4096 --blocks 512
+echo "Stage C exit: $?"
+
+echo
+echo "=== Stage D: bisect — big recording @2048 (five forwards) ==="
+DIF_TIME=1 ./target/release/dif-gpu \
+  --model "$MODEL" \
+  -p 'Write a detailed tutorial about Vulkan compute shaders.' \
+  --steps 16 --temp 0 --max-len 2048 --blocks 512
+echo "Stage D exit: $?"

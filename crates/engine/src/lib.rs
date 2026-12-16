@@ -507,6 +507,10 @@ pub struct Engine<'g> {
     pub n: usize,
     pub n_pad: usize,
     cmds: Option<Commands<'g>>,
+    /// DIF_CHUNKED: the same forward split into per-layer command buffers (embed / 28 layers /
+    /// final), run back-to-back by `forward` instead of the single big recording. Workaround for
+    /// the @4096 big-recording queue hang (run #29: big CB hangs, per-phase CBs do not).
+    cmds_chunks: Vec<Commands<'g>>,
     dbg: Option<Dbg>,
     dbg_cmds: Option<Commands<'g>>,
     /// Offsets into `small` (f32 elements).
@@ -883,6 +887,7 @@ impl<'g> Engine<'g> {
             n,
             n_pad,
             cmds: None,
+            cmds_chunks: Vec::new(),
             dbg: None,
             dbg_cmds: None,
             small_off,
@@ -1435,6 +1440,25 @@ impl<'g> Engine<'g> {
         let mut r = self.gpu.record(false)?;
         self.emit(&mut r, None, None)?;
         self.cmds = Some(r.finish()?);
+        if std::env::var("DIF_CHUNKED").is_ok() {
+            self.cmds_chunks.push({
+                let mut r = self.gpu.record(false)?;
+                self.emit_embed(&mut r, None)?;
+                r.finish()?
+            });
+            for li in 0..self.cfg.n_layers {
+                self.cmds_chunks.push({
+                    let mut r = self.gpu.record(false)?;
+                    self.emit_layer(&mut r, li, None)?;
+                    r.finish()?
+                });
+            }
+            self.cmds_chunks.push({
+                let mut r = self.gpu.record(false)?;
+                self.emit_final(&mut r, None, None)?;
+                r.finish()?
+            });
+        }
         Ok(())
     }
 
@@ -1515,6 +1539,12 @@ impl<'g> Engine<'g> {
             let dst = std::slice::from_raw_parts_mut(ptr as *mut u32, self.n);
             dst.copy_from_slice(tokens);
         }
+        if !self.cmds_chunks.is_empty() {
+            for c in &self.cmds_chunks {
+                self.gpu.run(c)?;
+            }
+            return Ok(());
+        }
         self.gpu
             .run(self.cmds.as_ref().expect("forward recorded"))?;
         Ok(())
@@ -1541,6 +1571,12 @@ impl<'g> Engine<'g> {
         unsafe {
             let dst = std::slice::from_raw_parts_mut(ptr as *mut u32, self.n);
             dst.copy_from_slice(tokens);
+        }
+        if bucket as usize == self.n_pad && !self.cmds_chunks.is_empty() {
+            for c in &self.cmds_chunks {
+                self.gpu.run(c)?;
+            }
+            return Ok(());
         }
         let cmds = if bucket as usize == self.n_pad {
             self.cmds.as_ref().expect("forward recorded")
