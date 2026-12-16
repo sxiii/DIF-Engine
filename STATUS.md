@@ -570,3 +570,13 @@ block-forward ≈ GEMM@512 (~120ms) + attn 512q×2048k (~70ms) + logits ~15ms �
   DIF_CHUNKED=1 forces). Overhead ~30 submits — negligible vs 2.5 s.
 - Open: block CBs (emit_block, one per block start) still single-CB and never ran at n=4096 —
   stage B of test-4096.sh is the test; chunk emit_block per layer if it hangs too.
+
+## Run #30 (2026-12-16): ALL GREEN at 4096 — goal achieved
+- scripts/test-4096.sh on a clean card (22.1 GiB free), all stages exit 0:
+  - A: 5x chunked forward @4096 — 2520-2563 ms each, stable.
+  - B: long prompt 2531 tokens, block decode @4096 — 1565 tokens in 7.40 s = **211.5 tok/s**
+    (1 prefill + 16 block forwards across 4 blocks of 512). Target was >= 117 tok/s on 2K+ input.
+  - C: explicit DIF_CHUNKED=1 — same numbers as A (default kicked in).
+  - D: big recording @2048 — 789-798 ms, still fine (threshold is between 2048 and 4096).
+- Original error is resolved: Goose can now send prompts up to 4096 tokens (model supports 32768;
+  VRAM precheck caps max-len before allocation, with a clear OutOfBudget message if the card is busy).
