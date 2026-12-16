@@ -118,9 +118,19 @@ fn main() {
 
     if std::env::var("DIF_TIME_PHASES").is_ok() {
         // per-phase GPU time (embed / each layer / final+logits), separate command buffers
-        for i in 0..3 {
+        // DIF_TRACE: single pass with per-phase streaming (see Engine::forward_phases);
+        // afterwards repeat the dif-server crash sequence — a logits-row download.
+        let trace = std::env::var("DIF_TRACE").is_ok();
+        let reps = if trace { 1 } else { 3 };
+        for i in 0..reps {
             let ph = eng.forward_phases(&seq).expect("forward_phases");
-            if i == 2 {
+            if trace {
+                let row = eng.logits(prompt_ids.len().min(n - 1));
+                let l2: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+                eprintln!("phase  logitsDL: ok (norm {l2:.3})");
+                eprintln!("trace complete");
+            }
+            if i == reps - 1 && !trace {
                 let total: f64 = ph.iter().map(|(_, ms)| *ms).sum();
                 let attn: Vec<f64> = ph.iter().filter(|(n, _)| n.starts_with("attn")).map(|(_, ms)| *ms).collect();
                 let ffn: Vec<f64> = ph.iter().filter(|(n, _)| n.starts_with("ffn")).map(|(_, ms)| *ms).collect();

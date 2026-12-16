@@ -1611,6 +1611,9 @@ impl<'g> Engine<'g> {
             dst.copy_from_slice(tokens);
         }
         let mut out: Vec<(String, f64)> = Vec::new();
+        // DIF_TRACE: stream one flushed line per phase, so a mid-run device loss leaves the
+        // last completed phase on the console (the default only prints at the very end).
+        let trace = std::env::var("DIF_TRACE").is_ok();
         let mut phase = |name: String, rec: &dyn Fn(&mut Recorder<'_>) -> Result<()>| -> Result<()> {
             let c0 = self.gpu.clock();
             let cmds = {
@@ -1620,7 +1623,11 @@ impl<'g> Engine<'g> {
             };
             self.gpu.run(&cmds)?;
             let c1 = self.gpu.clock();
-            out.push((name, (c1.wait_s - c0.wait_s) * 1e3));
+            let ms = (c1.wait_s - c0.wait_s) * 1e3;
+            if trace {
+                eprintln!("phase {name:>8}: {ms:8.1} ms");
+            }
+            out.push((name, ms));
             Ok(())
         };
         phase("embed".into(), &|r| self.emit_embed(r, None))?;
