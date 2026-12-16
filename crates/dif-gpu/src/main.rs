@@ -267,9 +267,9 @@ fn main() {
                         }
                     }
                     cands.sort_by(|a, x| x.0.total_cmp(&a.0).then(a.1.cmp(&x.1)));
-                    // never commit EOS ("endoftext") or the mask itself into an answer
-                    // slot; those positions stay masked and the text ends there
-                    cands.retain(|c| !dif::is_stop_token(c.2, cfg.eos, mask));
+                    // EOS is a real stop token: commit it, visible_prefix truncates there
+                    // (refusing to commit made positions retry forever — run #33)
+                    cands.retain(|c| c.2 != mask);
                     let mut filled = std::collections::HashSet::new();
                     for c in cands.into_iter().take(count) {
                         seq[bmask[c.1]] = c.2;
@@ -374,9 +374,8 @@ fn main() {
             }
         }
         cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        // never commit EOS ("endoftext") or the mask itself; those positions stay
-        // masked (the schedule retries them) and the visible text ends there
-        cands.retain(|c| !dif::is_stop_token(c.2, cfg.eos, mask));
+        // EOS is a real stop token: commit it, visible_prefix truncates there
+        cands.retain(|c| c.2 != mask);
         let take = cands.into_iter().take(count).collect::<Vec<_>>();
         // fill highest-confidence first; filled positions leave the mask set
         let mut filled = std::collections::HashSet::new();

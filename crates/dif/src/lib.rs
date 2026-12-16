@@ -40,13 +40,15 @@ pub fn transfer_count(step: usize, total_steps: usize, remaining: usize, eps: f3
     (remaining as f32 * p_transfer) as usize
 }
 
-/// True if `t` must never be committed into an answer slot.
+/// True if `t` ends the visible answer: EOS or the mask placeholder.
 ///
-/// The model's EOS ("endoftext", type CONTROL) decodes to its literal token text, so
-/// committing it surfaces as the word "endoftext" in the reply instead of ending the
-/// text; the mask token is the placeholder itself. Positions whose best prediction is
-/// one of these stay masked — the schedule retries them on later steps, and any output
-/// reader stops at the first mask/EOS, so the answer simply ends there.
+/// NOTE (run #33): Dream's EOS is a NORMAL-looking token — in the Instruct GGUF
+/// `tokenizer.ggml.eos_token_id = 151643` which decodes to "is" (HF generation_config:
+/// bos = eos = pad = 151643). llama-diffusion-cli stops the moment it is sampled, and so
+/// do we: EOS is committed like any token (visible_prefix then truncates the answer there).
+/// The OLD behaviour — refusing to commit EOS and retrying the position — made the model
+/// loop: every remaining slot wanted EOS, nothing was filled, and the schedule degenerated
+/// into "is is is..." / repetition collapse. The mask token is never a sampled candidate.
 pub fn is_stop_token(t: u32, eos: u32, mask: u32) -> bool {
     t == eos || t == mask
 }
@@ -321,7 +323,12 @@ impl<'a> Generator<'a> {
             stats.ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             step += 1;
         }
-        let out: Vec<u32> = self.seq[self.n_input..].to_vec();
+        // stop at the first EOS/mask (llama-diffusion-cli semantics: EOS ends the answer)
+        let out: Vec<u32> = self.seq[self.n_input..]
+            .iter()
+            .copied()
+            .take_while(|&t| !is_stop_token(t, cfg.eos, mask))
+            .collect();
         (out, stats)
     }
 }

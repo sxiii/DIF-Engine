@@ -47,6 +47,11 @@ struct Opts {
     seed: u64,
     fill_min: usize,
     no_stream: bool,
+    /// Clamp every request's temperature to 0 (greedy). Run #35: temp>0 needs ~128
+    /// diffusion steps on this model (llama.cpp degenerates at 32 too) AND the CPU
+    /// sampler costs 1.5-12 s/step there, so greedy + compact logits path is the only
+    /// viable mode for chat clients that send temperature unconditionally (Goose).
+    force_greedy: bool,
 }
 
 fn parse_args() -> Opts {
@@ -65,6 +70,7 @@ fn parse_args() -> Opts {
         seed: 42,
         fill_min: 0,
         no_stream: false,
+        force_greedy: false,
     };
     let mut i = 1;
     while i < args.len() {
@@ -90,6 +96,7 @@ fn parse_args() -> Opts {
             "--top-p" => { let v: f32 = next(&mut i).parse().expect("--top-p: number"); o.top_p = v; }
             "--seed" => { let v: u64 = next(&mut i).parse().expect("--seed: number"); o.seed = v; }
             "--fill" => { let v: usize = next(&mut i).parse().expect("--fill: number"); o.fill_min = v; }
+            "--force-greedy" => o.force_greedy = true,
             "--no-stream" => o.no_stream = true,
             other => panic!("unknown arg {other}"),
         }
@@ -260,6 +267,12 @@ fn build_chat_text(messages: &[(String, String)]) -> String {
         s.push_str(&sys.join("\n"));
         s.push('\n');
     }
+    // Prime the assistant slot, mirroring dif-gpu --chat ("<|user|>\n{text}<|assistant|>\n").
+    // Without this trailing marker the mask region starts immediately after the user
+    // text and the model fills it with junk instead of an answer.
+    if messages.last().map(|(r, _)| r == "user").unwrap_or(false) {
+        s.push_str("<|assistant|>\n");
+    }
     s
 }
 
@@ -284,13 +297,17 @@ fn run_generation(
         return;
     }
     let remaining_all = n - pl;
-    let budget = max_tokens.unwrap_or(remaining_all).min(remaining_all);
+    // Goose (and other OpenAI clients) often omit max_tokens; an uncapped budget lets the
+    // diffusion model keep denoising long after the answer ends. Cap the default at 1024
+    // new tokens; explicit max_tokens from the client is still honored up to `remaining`.
+    const DEFAULT_MAX_NEW: usize = 1024;
+    let budget = max_tokens.unwrap_or(remaining_all.min(DEFAULT_MAX_NEW)).min(remaining_all);
     if budget == 0 {
         let _ = out.send(Out::Done(String::new(), pl, 0));
         return;
     }
 
-    let temp = temp.unwrap_or(o.temp);
+    let temp = if o.force_greedy { 0.0 } else { temp.unwrap_or(o.temp) };
     let mut seq = prompt_ids.clone();
     seq.resize(n, mask);
     let mut remaining = budget;
@@ -387,8 +404,8 @@ fn run_generation(
                         }
                     }
                     cands.sort_by(|a, x| x.0.total_cmp(&a.0).then(a.1.cmp(&x.1)));
-                    // never commit EOS ("endoftext") or the mask into an answer slot
-                    cands.retain(|c| !dif::is_stop_token(c.2, eos, mask));
+                    // EOS is a real stop token: commit it, delta() truncates there
+                    cands.retain(|c| c.2 != mask);
                     let mut filled_pos = std::collections::HashSet::new();
                     for c in cands.into_iter().take(count) {
                         let pos = bmask[c.1];
@@ -474,8 +491,8 @@ fn run_generation(
             }
         }
         cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        // never commit EOS ("endoftext") or the mask into an answer slot
-        cands.retain(|c| !dif::is_stop_token(c.2, eos, mask));
+        // EOS is a real stop token: commit it, delta() truncates there
+        cands.retain(|c| c.2 != mask);
         let mut filled = std::collections::HashSet::new();
         for c in cands.into_iter().take(count) {
             seq[mask_pos[c.1]] = c.2;
@@ -844,7 +861,7 @@ fn selftest() {
     // full request parsing path
     let o = Opts { model: "x".into(), host: "127.0.0.1".into(), port: 1, max_len: 512,
                    blocks: 0, steps: 32, eps: 0.001, temp: 0.0, top_k: 0, top_p: 1.0, seed: 42,
-                   fill_min: 0, no_stream: false };
+                   fill_min: 0, no_stream: false, force_greedy: false };
     let (msgs, stream, max_tokens, temp) = parse_chat(body, &o).expect("parse_chat");
     assert!(stream);
     assert_eq!(max_tokens.unwrap(), 64);
@@ -856,7 +873,7 @@ fn selftest() {
     assert!(text.contains("Be brief."), "system folded: {text:?}");
     assert!(text.contains("<|user|>\nHi \"quote\" A\n"), "user turn: {text:?}");
     assert!(text.contains("<|assistant|>\nHello!\n"), "assistant turn: {text:?}");
-    assert!(text.ends_with("<|user|>\nBye\n"), "parts content: {text:?}");
+    assert!(text.ends_with("<|user|>\nBye\n<|assistant|>\n"), "parts content: {text:?}");
     // bad JSON is rejected
     assert!(json::parse("{\"a\": }").is_err());
     println!("selftest: OK");

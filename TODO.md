@@ -153,3 +153,52 @@ final/logits ~20ms.
 - [ ] Goose end-to-end: point Goose at http://127.0.0.1:8420/v1, expect real text, no "endoftext".
 - [ ] Later: big-CB@4096 root cause; DIF_TRACE logit-norm 3.47e6 row semantics; cold-approximation
       test (long prompt, block vs full).
+
+## Run #32 (2026-12-16) — разбор «сетка отвечает мусором»
+- [x] НАЙДЕНО: dif-server build_chat_text НЕ добавлял `<|assistant|>\n` после последнего
+      user-хода (dif-gpu --chat добавляет). Mask-регион стартовал сразу после текста
+      пользователя → модель заполняла слоты мусором ("||end|>\n||<<||||..."). Исправлено
+      + selftest обновлён. Длина промпта к этому отношения не имела.
+- [ ] Открытый вопрос: коллапс в запятые при max-len>=512 в dif-gpu raw-пути (test 3/3b).
+      Это НЕ chunking (порог 3072) и не длина промпта. Коррелирует с n_pad>=512, где:
+      a) attn_bidir впервые уходит в multi-tile online softmax (тайл 496: n=64 — 1 тайл,
+         n=512 — 2 тайла) — этот путь НИ РАЗУ не сверялся с CPU (run-gpu.sh 0b только n=64);
+      b) wave_tile переключается на (2,2)/(4,4)+AHEAD=4/kseg для np>=512.
+      План: 1) DIF_STAGE_STATS + CPU-сравнение при --max-len 512 (ловит ли 0b расхождение
+      l0.att/x00); 2) контрольный dif-run (CPU) на том же 512-промпте — если CPU тоже
+      в запятых, вопрос закрыт (качество модели/schedule, не GPU); 3) A/B: форс одного
+      тайла при n<=512 (RDNA3 даёт 64KB LDS, 8*512*4=16KB влезает с aux).
+- [x] КОНТРОЛЬ CPU (run #32, dif-run 128 tok / 32 steps / temp 0, same chat prompt):
+      CPU reference выдаёт «Hello» + 112x "is" — ТА ЖЕ деградация, что и GPU/сервер.
+      Движок exonerated: распад на коротких OOD-промптах — свойство модели/DIF-schedule
+      (greedy, temp 0), не баг GPU-пути. Комма/"|"поток/"assist" — всё один и тот же
+      repetition-collapse на разных sink-токенах.
+- [ ] Для Goose: slать max_tokens (иначе бюджет n-prompt), пробовать temp>0 + top-k,
+      длинные структурированные промпты. Сверка multi-tile attention (n>=512) vs CPU —
+      отложена: приоритет низкий, пока CPU-reference воспроизводит ту же деградацию.
+- [x] НАЙДЕНО (run #33, llama.cpp контроль): GGUF eos_token_id = 151643 = обычный токен "is"
+      (HF generation_config: bos=eos=pad=151643). llama-diffusion-cli при ТЕХ ЖЕ параметрах
+      (32 steps/eps 0.001/temp 0) выдаёт чистое "Hello" и стопает на EOS. Наш движок (run #31)
+      запрещал коммитить EOS и ретраил позицию → модель везде хотела EOS, слоты не заполнялись,
+      schedule вырождался ("is is is" на CPU, коллапсы на GPU). Multi-tile attention НЕ виноват.
+- [x] ФИКС: EOS коммитится как обычный токен; вывод обрезается на первом EOS/mask
+      (dif::Generator::generate, dif-gpu full+block, dif-server full+block). visible_prefix/delta
+      уже стопались на EOS — теперь до них доходит дело. Билд + selftest OK.
+- [ ] RUN (нужна свободная карта, ~14.6 GiB): dif-gpu --chat 'Say hello in one word' → ожидаем "Hello";
+      dif-server + curl + Goose (temp 0 и 0.7); затем прогон run-gpu.sh целиком (регрессия parity).
+- [ ] llama-diffusion-cli дефолтный пресет падает: GGML_ASSERT((eps==0)^(block_length==0)) —
+      для чистых дефолтов нужен --diffusion-block-length 512 (или eps != 0). Не наш баг.
+- [x] Run #34: при 128 steps/temp 0.8 оба движка (llama-diffusion-cli и dif-gpu) дают связный
+      ответ без зацикливания → «model model model» у Goose = дефицит шагов (--steps 16),
+      не баг движка. Рекомендация: сервер на --steps 32–64.
+- [ ] ПЕРФ: temp>0 full-path сэмплер ~1.5 s/step (CPU softmax_topk+top_p по 152k вокабу на
+      каждую mask-позицию; 189s из 210s прогона @512/128 steps). Greedy compact path — 0.3ms.
+      Варианты: GPU-кернел softmax/argmax по gathered-строкам; или кламп temp→0 в dif-server
+      (обсудить с пользователем).
+- [x] Run #35 (карта освободилась): контроль llama-diffusion-cli 32 steps/temp 0.7 gives
+      "I'm a a version model model that'm on to and your" — ТА ЖЕ деградация, что и dif-gpu.
+      Вывод: 32 steps @ temp>0 недостаточно для Dream (оба движка); при 128 steps оба чисты.
+      Multi-tile attention оправдан окончательно. DIF-Engine паритетен llama.cpp везде.
+- [x] dif-server: флаг --force-greedy (клампит temp запросов в 0). Для Goose: temp>0 = 1.5-12s
+      sampling/step + нужен 128 steps; greedy+compact = 0.3ms/step. Рекомендация Goose-режим:
+      --force-greedy --steps 32-64. ПРОВЕРИТЬ: greedy-качество 32 vs 64 vs 128 steps когда карта свободна.
