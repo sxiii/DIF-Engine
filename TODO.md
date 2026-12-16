@@ -101,3 +101,22 @@ final/logits ~20ms.
 - [ ] Опционально: block-forward 212ms — большая часть attn (512q x 2048k); можно пробовать
       блоки 256 (дешевле prefill-амортизация? нет — больше forward'ов) или sliding-window
       ключей для далёких блоков. Не раньше, чем качество подтвердит usefulness.
+
+## Run #27: prefill @4096 → VK_ERROR_DEVICE_LOST (hard recovery) — диагностика
+- Сервер поднялся (нужно 18.4 GiB), первый запрос (prefill full-forward @4096) уронил
+  контекст. После краша VRAM показывает ~23.2 GiB used при отсутствующих процессах —
+  похоже на зомби-BO после context loss (лечится только ребутом) ИЛИ на eviction-hang
+  (STATUS ужеdocumented: radv+GTT eviction «has hung the card twice»).
+- Гипотезы: H1 — багCompute на 4096 (полный forward @4096 не прогонялся ни разу;
+  @2048 prefill ок); H2 — нехватка VRAM: ~20.8 GiB аллокаций + десктоп (Goose Electron
+  ~1-2 GiB) впритык к 24 GiB → eviction → hang.
+- План: ребут → повтор dif-server @4096. Упало снова → H1: DIF_TIME=1 dif-gpu
+  --max-len 4096 (изолированный full forward), затем DIF_ENG_DEBUG=1 (per-kernel times).
+- Если H2 (ёмкость): compact-prefill — в block-режиме prefill'у нужны логиты только
+  строки pl-1: звать forward_masked(&seq, &[pl-1]) (bucket-64 запись уже существует)
+  и читать eng.logits(0); тогда logits-буфер в block-режиме можно ужать до block_b
+  строк (-2 GiB @4096), НО: полный emit_final пишет n строк — нужно в block-режиме
+  не записывать bucket-варианты > block_b и запретить full-пути (или аллоцировать
+  max(block_b, ...) с гейтом). Аккуратно.
+- Запасной конфиг, если 4096 не влезает: --max-len 2048 --blocks 512 (verified, пик
+  18.6 GiB в run #26) — для Goose-сессий до ~2K промпта.
