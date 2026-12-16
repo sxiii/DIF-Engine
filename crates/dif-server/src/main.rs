@@ -275,6 +275,7 @@ fn run_generation(
     out: Sender<Out>,
 ) {
     let mask = eng.cfg.mask_token;
+    let eos = eng.cfg.eos;
     let prompt_ids = tok.encode(text, true);
     let n = eng.n;
     let pl = prompt_ids.len();
@@ -299,10 +300,11 @@ fn run_generation(
     let mut probs = vec![0f32; eng.cfg.vocab];
     let mut rng = dif::Rng::new(o.seed);
 
-    fn delta(seq: &[u32], tok: &tokenizer::Tokenizer, pl: usize, mask: u32,
+    fn delta(seq: &[u32], tok: &tokenizer::Tokenizer, pl: usize, mask: u32, eos: u32,
             stream: bool, emitted: &mut usize, out: &Sender<Out>) {
         let mut idx = pl + *emitted;
-        while idx < seq.len() && seq[idx] != mask {
+        // stop at the first mask (still-empty slot) or EOS (end of text)
+        while idx < seq.len() && seq[idx] != mask && seq[idx] != eos {
             idx += 1;
         }
         if idx > pl + *emitted {
@@ -319,11 +321,10 @@ fn run_generation(
     // denoise the budget region block-by-block over the cached K/V. Rows outside the
     // current block keep their prefill/previous-block K/V (approximate prefix cache).
     // Greedy only; streaming granularity is per-block-prefix like the full path.
-    if eng.block_b > 0 {
-        if temp > 0.0 {
-            let _ = out.send(Out::Err(400, "block mode (--blocks) is greedy-only (temp=0)".into()));
-            return;
-        }
+    // With temp > 0 the sampled path needs per-position logits downloads, so fall
+    // back to the (slower, but correct) full path rather than refusing the request —
+    // Goose sends a nonzero temperature by default.
+    if eng.block_b > 0 && temp <= 0.0 {
         let b = eng.block_b;
         if let Err(e) = eng.forward(&seq) {
             let _ = out.send(Out::Err(500, format!("prefill failed: {e:?}")));
@@ -332,7 +333,17 @@ fn run_generation(
         // j==0 source row (position lo-1) for a block: for the first block it exists
         // only in the PREFILL logits; for later blocks it is carried from the previous
         // block's last forward (row b-1 of the block-local logits).
-        let mut prev_src: Vec<f32> = if pl >= b { eng.logits(pl - 1) } else { Vec::new() };
+        let mut prev_src: Vec<f32> = if pl >= b {
+            match eng.logits(pl - 1) {
+                Ok(row) => row,
+                Err(e) => {
+                    let _ = out.send(Out::Err(500, format!("logits download failed: {e:?}")));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let mut lo = (pl / b) * b;
         while lo < n && remaining > 0 {
             let bmask: Vec<usize> =
@@ -376,6 +387,8 @@ fn run_generation(
                         }
                     }
                     cands.sort_by(|a, x| x.0.total_cmp(&a.0).then(a.1.cmp(&x.1)));
+                    // never commit EOS ("endoftext") or the mask into an answer slot
+                    cands.retain(|c| !dif::is_stop_token(c.2, eos, mask));
                     let mut filled_pos = std::collections::HashSet::new();
                     for c in cands.into_iter().take(count) {
                         let pos = bmask[c.1];
@@ -383,17 +396,23 @@ fn run_generation(
                         filled_pos.insert(pos);
                     }
                     mask_pos = mask_pos.into_iter().filter(|p| !filled_pos.contains(p)).collect();
-                    remaining -= count;
-                    delta(&seq, tok, pl, mask, stream, &mut emitted, &out);
+                    remaining = mask_pos.len();
+                    delta(&seq, tok, pl, mask, eos, stream, &mut emitted, &out);
                 }
                 // next block's j==0 source: row b-1 of this block's last-forward logits
                 if lo + b < n {
-                    prev_src = eng.logits(b - 1);
+                    match eng.logits(b - 1) {
+                        Ok(row) => prev_src = row,
+                        Err(e) => {
+                            let _ = out.send(Out::Err(500, format!("logits download failed: {e:?}")));
+                            return;
+                        }
+                    }
                 }
             }
             lo += b;
         }
-        delta(&seq, tok, pl, mask, stream, &mut emitted, &out);
+        delta(&seq, tok, pl, mask, eos, stream, &mut emitted, &out);
         let full = tok.decode(&seq[pl..pl + emitted]);
         let _ = out.send(Out::Done(String::from_utf8_lossy(&full).to_string(), pl, emitted));
         return;
@@ -441,7 +460,13 @@ fn run_generation(
         } else {
             for (ci, &pos) in mask_pos.iter().enumerate() {
                 let src = if pos > 0 { pos - 1 } else { 0 };
-                let row = eng.logits(src);
+                let row = match eng.logits(src) {
+                    Ok(row) => row,
+                    Err(e) => {
+                        let _ = out.send(Out::Err(500, format!("logits download failed: {e:?}")));
+                        return;
+                    }
+                };
                 dif::softmax_topk(&row, o.top_k, &mut probs);
                 dif::top_p_filter(&mut probs, o.top_p);
                 let (t, conf) = dif::sample(&mut probs, temp, &mut rng);
@@ -449,6 +474,8 @@ fn run_generation(
             }
         }
         cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // never commit EOS ("endoftext") or the mask into an answer slot
+        cands.retain(|c| !dif::is_stop_token(c.2, eos, mask));
         let mut filled = std::collections::HashSet::new();
         for c in cands.into_iter().take(count) {
             seq[mask_pos[c.1]] = c.2;
@@ -460,10 +487,10 @@ fn run_generation(
             .filter(|(i, _)| !filled.contains(&i))
             .map(|(_, p)| p)
             .collect();
-        remaining -= count;
-        delta(&seq, tok, pl, mask, stream, &mut emitted, &out);
+        remaining = mask_pos.len();
+        delta(&seq, tok, pl, mask, eos, stream, &mut emitted, &out);
     }
-    delta(&seq, tok, pl, mask, stream, &mut emitted, &out);
+    delta(&seq, tok, pl, mask, eos, stream, &mut emitted, &out);
     let full = tok.decode(&seq[pl..pl + emitted]);
     let _ = out.send(Out::Done(String::from_utf8_lossy(&full).to_string(), pl, emitted));
 }

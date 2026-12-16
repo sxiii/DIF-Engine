@@ -136,3 +136,20 @@ final/logits ~20ms.
 - [ ] Later: figure out WHY the big CB hangs only at 4096 (radv? grid 152064x4096 = 622M WGs? VRAM
       placement?) — chunking is a workaround, root cause still unknown. Also the odd logit norm
       3.47e6 from DIF_TRACE row download vs 2220 parity — check row semantics.
+
+## Run #31 (2026-12-16) — endoftext fix + hardening; user runs GPU tests
+- [x] Engine::logits -> Result; dif-server 500s instead of crashing the engine thread.
+- [x] Fault-info query on FAILED runs (DeviceLost now carries the page-fault address if there was one).
+- [x] EOS/mask never committed into answer slots; delta()/output stop at first mask/EOS (fixes
+      literal "endoftext" replies and empty answers).
+- [x] dif-server: temp>0 with --blocks falls back to full path (Goose sends temp!=0 by default).
+- [ ] RUN: ./scripts/test-4096.sh — Stage B may still die; the new error message should now name
+      the faulting buffer if it's a page fault. If it dies with NO fault info + radv "CS cancelled":
+      VRAM contention with qwen4, not an engine bug — rerun when the backend is idle, or use
+      --max-len 2048 --blocks 512 (verified run #26, peak 18.6 GiB).
+- [ ] RUN: ./run-gpu.sh (full suite — no kernel changes this round, but cheap insurance).
+- [ ] RUN: dif-server --model models/Dream-Coder-v0-Instruct-7B.i1-Q4_K_M.gguf --max-len 4096
+      --blocks 512 --steps 16; curl /health; curl chat completion (temp 0 AND temp 0.7).
+- [ ] Goose end-to-end: point Goose at http://127.0.0.1:8420/v1, expect real text, no "endoftext".
+- [ ] Later: big-CB@4096 root cause; DIF_TRACE logit-norm 3.47e6 row semantics; cold-approximation
+      test (long prompt, block vs full).

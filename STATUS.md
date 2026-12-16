@@ -580,3 +580,28 @@ block-forward ≈ GEMM@512 (~120ms) + attn 512q×2048k (~70ms) + logits ~15ms �
   - D: big recording @2048 — 789-798 ms, still fine (threshold is between 2048 and 4096).
 - Original error is resolved: Goose can now send prompts up to 4096 tokens (model supports 32768;
   VRAM precheck caps max-len before allocation, with a clear OutOfBudget message if the card is busy).
+
+## Run #31 (2026-12-16): endoftext fix + DeviceLost hardening (code; GPU tests pending)
+- Stage B rerun of test-4096.sh died INTERMITTENTLY: prompt 2531 tokens, chunked prefill "completed"
+  (fake fence), next submit (logits download) got VK_ERROR_DEVICE_LOST + radv "CS cancelled / hard
+  recovery". Same via dif-server (uncaught panic in Engine::logits killed the engine thread).
+  Stages A/C/D passed. Run #30's Stage B had passed at 211.5 tok/s — so the @4096 prefill is
+  flaky under the shared card (qwen4 resident), not deterministically broken.
+- Fixes this round (no kernel changes; full ./run-gpu.sh still required before trusting):
+  1. Engine::logits returns Result (was .expect panic). dif-server maps any download failure to
+     HTTP 500 (Out::Err) instead of killing the engine thread; dif-gpu propagates as clean exit.
+  2. Gpu::run now queries VK_EXT_device_fault EVEN WHEN the run fails — a page fault behind a
+     DeviceLost gets named with its faulting address instead of guessed at (radv answers the
+     fault query even on a lost device; check_fault used to run only after successful runs).
+  3. Stop-token policy (the "outputs endoftext / empty answer" bug): EOS 151643 and mask 151666 are
+     never committed into answer slots (dif::is_stop_token filter on all candidate paths — greedy
+     argmax, block argmax, sampled). Those positions stay masked; the schedule retries them; the
+     visible text ends there (dif::visible_prefix for CLI output; delta() stops at first mask/EOS).
+     Root cause of "endoftext": EOS is a CONTROL token whose literal text ("endoftext") was decoded
+     into the reply when committed, and delta() then stopped at the first remaining mask.
+  4. dif-server block mode with temp > 0: falls back to the full (slow, sampled) path instead of
+     HTTP 400 — Goose sends nonzero temperature by default. Greedy (temp=0) still uses blocks.
+  5. dif-server/dif-gpu candidate bookkeeping: remaining = mask_pos.len() after filtering (was
+     -= count, which drifted when candidates were skipped).
+- Still open: intermittent Stage B DeviceLost root cause (fault address will now be printed);
+  big-CB@4096 root cause; DIF_TRACE logit-norm 3.47e6 semantics.

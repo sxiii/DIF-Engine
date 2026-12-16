@@ -155,7 +155,16 @@ impl Gpu {
             k.wait_s += waited.as_secs_f64();
             k.submit_s += (t0.elapsed() - waited).as_secs_f64();
             self.clock.set(k);
-            w?;
+            if let Err(e) = w {
+                // A failed run is still diagnosable: radv answers vkGetDeviceFaultInfoEXT
+                // with the process's last GPU fault even after the device is lost, and that
+                // is exactly when we need the faulting address. Ask before returning, so a
+                // page fault behind a DeviceLost is named instead of guessed at.
+                if let Err(fe) = self.check_fault() {
+                    return Err(Error::DeviceLost(format!("{e} | {fe}")));
+                }
+                return Err(e);
+            }
         }
         self.check_fault()?;
         if !c.timed {

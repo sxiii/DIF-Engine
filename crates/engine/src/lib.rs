@@ -1702,14 +1702,13 @@ impl<'g> Engine<'g> {
 
     /// Row `pos` of the logits from the last forward, copied down from VRAM: `[vocab]` f32.
     /// Slow path (only for temp > 0 sampling / parity tests) — greedy uses [`Engine::argmax`].
-    pub fn logits(&self, pos: usize) -> Vec<f32> {
+    pub fn logits(&self, pos: usize) -> Result<Vec<f32>> {
         let mut out = vec![0f32; self.cfg.vocab];
         let bytes: &mut [u8] =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4) };
         self.gpu
-            .download(&self.logits, (pos * self.cfg.vocab) as u64 * 4, bytes)
-            .expect("download logits row");
-        out
+            .download(&self.logits, (pos * self.cfg.vocab) as u64 * 4, bytes)?;
+        Ok(out)
     }
 }
 

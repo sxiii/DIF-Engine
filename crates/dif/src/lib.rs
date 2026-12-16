@@ -40,6 +40,26 @@ pub fn transfer_count(step: usize, total_steps: usize, remaining: usize, eps: f3
     (remaining as f32 * p_transfer) as usize
 }
 
+/// True if `t` must never be committed into an answer slot.
+///
+/// The model's EOS ("endoftext", type CONTROL) decodes to its literal token text, so
+/// committing it surfaces as the word "endoftext" in the reply instead of ending the
+/// text; the mask token is the placeholder itself. Positions whose best prediction is
+/// one of these stay masked — the schedule retries them on later steps, and any output
+/// reader stops at the first mask/EOS, so the answer simply ends there.
+pub fn is_stop_token(t: u32, eos: u32, mask: u32) -> bool {
+    t == eos || t == mask
+}
+
+/// Output tokens up to (excluding) the first EOS/mask — the visible answer.
+pub fn visible_prefix(tokens: &[u32], eos: u32, mask: u32) -> Vec<u32> {
+    tokens
+        .iter()
+        .copied()
+        .take_while(|&t| !is_stop_token(t, eos, mask))
+        .collect()
+}
+
 /// Softmax over logits with top-k masking; returns probabilities.
 pub fn softmax_topk(logits: &[f32], top_k: usize, buf: &mut [f32]) {
     let n = logits.len();

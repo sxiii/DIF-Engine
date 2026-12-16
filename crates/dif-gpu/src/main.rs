@@ -125,7 +125,7 @@ fn main() {
         for i in 0..reps {
             let ph = eng.forward_phases(&seq).expect("forward_phases");
             if trace {
-                let row = eng.logits(prompt_ids.len().min(n - 1));
+                let row = eng.logits(prompt_ids.len().min(n - 1)).expect("logits download");
                 let l2: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
                 eprintln!("phase  logitsDL: ok (norm {l2:.3})");
                 eprintln!("trace complete");
@@ -190,7 +190,7 @@ fn main() {
         eng.forward(&seq).expect("forward");
         // first masked position, shifted logits (pos predicts from pos-1; pos 0 from itself)
         let pos = prompt_ids.len();
-        let row = eng.logits(if pos > 0 { pos - 1 } else { 0 });
+        let row = eng.logits(if pos > 0 { pos - 1 } else { 0 }).expect("logits download");
         let mut top: Vec<(usize, f32)> = row
             .iter()
             .enumerate()
@@ -229,7 +229,11 @@ fn main() {
         // For the first block it only exists in the PREFILL logits (the buffer is
         // overwritten by every block forward), so grab it now; for later blocks it is
         // row b-1 of the previous block's last forward (carried at the bottom).
-        let mut prev_src: Vec<f32> = if p_len >= b { eng.logits(p_len - 1) } else { Vec::new() };
+        let mut prev_src: Vec<f32> = if p_len >= b {
+            eng.logits(p_len - 1).expect("logits download")
+        } else {
+            Vec::new()
+        };
         let mut lo = (p_len / b) * b;
         while lo < n {
             let mut bmask: Vec<usize> = (lo..(lo + b).min(n)).filter(|p| *p >= p_len).collect();
@@ -263,6 +267,9 @@ fn main() {
                         }
                     }
                     cands.sort_by(|a, x| x.0.total_cmp(&a.0).then(a.1.cmp(&x.1)));
+                    // never commit EOS ("endoftext") or the mask itself into an answer
+                    // slot; those positions stay masked and the text ends there
+                    cands.retain(|c| !dif::is_stop_token(c.2, cfg.eos, mask));
                     let mut filled = std::collections::HashSet::new();
                     for c in cands.into_iter().take(count) {
                         seq[bmask[c.1]] = c.2;
@@ -277,13 +284,13 @@ fn main() {
                 }
                 // next block's j==0 source: row b-1 of this block's last-forward logits
                 if lo + b < n {
-                    prev_src = eng.logits(b - 1);
+                    prev_src = eng.logits(b - 1).expect("logits download");
                 }
             }
             lo += b;
         }
         let secs = t1.elapsed().as_secs_f64();
-        let out: Vec<u32> = seq[p_len..].to_vec();
+        let out: Vec<u32> = dif::visible_prefix(&seq[p_len..], cfg.eos, mask);
         let text = String::from_utf8_lossy(&tok.decode(&out)).to_string();
         println!("{text}");
         let mean = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
@@ -359,7 +366,7 @@ fn main() {
                 let (conf, t) = if compact { am[ci] } else { am[src] };
                 cands.push((conf, ci, t));
             } else {
-                let row = eng.logits(src);
+                let row = eng.logits(src).expect("logits download");
                 dif::softmax_topk(&row, params.top_k, &mut probs);
                 dif::top_p_filter(&mut probs, params.top_p);
                 let (t, conf) = dif::sample(&mut probs, params.temp, &mut rng);
@@ -367,6 +374,9 @@ fn main() {
             }
         }
         cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // never commit EOS ("endoftext") or the mask itself; those positions stay
+        // masked (the schedule retries them) and the visible text ends there
+        cands.retain(|c| !dif::is_stop_token(c.2, cfg.eos, mask));
         let take = cands.into_iter().take(count).collect::<Vec<_>>();
         // fill highest-confidence first; filled positions leave the mask set
         let mut filled = std::collections::HashSet::new();
@@ -380,10 +390,10 @@ fn main() {
             .filter(|(i, _)| !filled.contains(&i))
             .map(|(_, p)| p)
             .collect();
-        remaining -= count;
+        remaining = mask_pos.len();
     }
     let secs = t1.elapsed().as_secs_f64();
-    let out: Vec<u32> = seq[prompt_ids.len()..].to_vec();
+    let out: Vec<u32> = dif::visible_prefix(&seq[prompt_ids.len()..], cfg.eos, mask);
     let text = String::from_utf8_lossy(&tok.decode(&out)).to_string();
     println!("{text}");
     let mean = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
