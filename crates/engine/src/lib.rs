@@ -1440,7 +1440,13 @@ impl<'g> Engine<'g> {
         let mut r = self.gpu.record(false)?;
         self.emit(&mut r, None, None)?;
         self.cmds = Some(r.finish()?);
-        if std::env::var("DIF_CHUNKED").is_ok() {
+        // Chunked by default from n_pad >= 3072: the single big recording hangs the queue at
+        // 4096 (run #29 — big CB @2048 fine, @4096 hangs; per-layer CBs survive @4096).
+        let chunked = match std::env::var("DIF_CHUNKED") {
+            Ok(v) => v != "0",
+            Err(_) => self.n_pad >= 3072,
+        };
+        if chunked {
             self.cmds_chunks.push({
                 let mut r = self.gpu.record(false)?;
                 self.emit_embed(&mut r, None)?;

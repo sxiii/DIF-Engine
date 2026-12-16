@@ -127,3 +127,12 @@ final/logits ~20ms.
 - [ ] Re-verify when card is free (>=21 GiB): dif-server --max-len 4096 --blocks 512 --steps 16,
       then Goose chat request at temperature=0. Block forwards @4096 still untested end-to-end.
 - [ ] If it still dies with a truly free card: DIF_ENG_DEBUG=1 dif-gpu --max-len 4096 (last-kernel trace).
+
+## Run #29 follow-ups
+- [x] Big-recording @4096 hang isolated; DIF_CHUNKED default >=3072; 5x forward passes.
+- [ ] test-4096.sh Stage B: block forwards @4096 (chunked prefill now) — verify no hang; if it hangs,
+      chunk emit_block per layer like record() does.
+- [ ] Then: dif-server --max-len 4096 --blocks 512 --steps 16 + Goose (temperature=0) end-to-end.
+- [ ] Later: figure out WHY the big CB hangs only at 4096 (radv? grid 152064x4096 = 622M WGs? VRAM
+      placement?) — chunking is a workaround, root cause still unknown. Also the odd logit norm
+      3.47e6 from DIF_TRACE row download vs 2220 parity — check row semantics.

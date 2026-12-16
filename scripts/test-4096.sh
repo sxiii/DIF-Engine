@@ -11,7 +11,7 @@ echo "=== budget (need >= 20 GiB free) ==="
 ./target/release/examples/budget || exit 1
 
 echo
-echo "=== Stage A: DIF_TIME, five big-recording forwards @4096 ==="
+echo "=== Stage A: five forwards @4096 (chunked by default since n_pad>=3072) ==="
 DIF_TIME=1 ./target/release/dif-gpu \
   --model "$MODEL" \
   -p 'Write a detailed tutorial about Vulkan compute shaders.' \
@@ -19,7 +19,7 @@ DIF_TIME=1 ./target/release/dif-gpu \
 echo "Stage A exit: $?"
 
 echo
-echo "=== Stage B: long prompt (~1300 tokens), block decode @4096 ==="
+echo "=== Stage B: long prompt (2531 tokens) — chunked prefill + BLOCK forwards @4096 ==="
 python3 -c "print('The quick brown fox jumps over the lazy dog. Vulkan compute shaders run on GPU workgroups with local memory.', end=' ')" | \
   python3 -c "import sys; sys.stdout.write(sys.stdin.read() * 115)" > /tmp/dif_long_prompt.txt
 echo "prompt bytes: $(wc -c < /tmp/dif_long_prompt.txt)"

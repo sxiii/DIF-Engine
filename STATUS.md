@@ -554,3 +554,19 @@ block-forward ≈ GEMM@512 (~120ms) + attn 512q×2048k (~70ms) + logits ~15ms �
 - UNTESTED: the 4096 path under free VRAM (prefill proved fine once; block forwards @4096 cache
   still never ran to completion). Next: run dif-server --max-len 4096 --blocks 512 --steps 16
   with >= 21 GiB free (other LLM idle), then Goose request with temperature=0.
+
+## Run #29 (2026-12-16): @4096 root cause isolated — big-recording queue hang; DIF_CHUNKED fixes it
+- Clean card (22 GiB free), deterministic repro via scripts/test-4096.sh:
+  - Big pre-recorded full forward @4096: first submit "completes" (wall ~2044 ms — the documented
+    fake fence completion after the kernel's 2 s queue reset), NEXT submit gets DEVICE_LOST.
+    Same for dif-server (died at the logits(pl-1) download right after prefill).
+  - forward_phases (58 small CBs, identical kernels/args via the same emit_* functions): ALL pass,
+    including the logits-row download. Big CB @2048 (5x DIF_TIME): fine (790 ms).
+  => trigger is the single-big-CB packaging at n=4096 specifically (2048 fine, 4096 hangs);
+     per-dispatch args are exonerated (same dispatches survive in small CBs).
+- FIX: DIF_CHUNKED — engine records the full forward as 30 per-layer CBs (embed / 28 layers / final)
+  and forward()/forward_masked() run them back-to-back. Verified: 5x forward @4096 pass, 2517-2557 ms
+  (real compute; phases summed ~2500 ms). Now DEFAULT for n_pad >= 3072 (DIF_CHUNKED=0 disables,
+  DIF_CHUNKED=1 forces). Overhead ~30 submits — negligible vs 2.5 s.
+- Open: block CBs (emit_block, one per block start) still single-CB and never ran at n=4096 —
+  stage B of test-4096.sh is the test; chunk emit_block per layer if it hangs too.
