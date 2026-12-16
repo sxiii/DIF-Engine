@@ -13,6 +13,7 @@ fn main() {
     let mut prompt = None;
     let mut chat = false;
     let mut params = dif::Params::default();
+    let mut blocks_flag = 0usize;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -53,11 +54,24 @@ fn main() {
                 i += 1;
                 params.max_len = args[i].parse().unwrap();
             }
+            "--blocks" => {
+                i += 1;
+                blocks_flag = args[i].parse().unwrap();
+            }
             other => panic!("unknown arg {other}"),
         }
         i += 1;
     }
     let model = model.expect("--model required");
+    // M3 block decode: --blocks B (or DIF_BLOCKS env) — the engine records block
+    // forwards of B rows; generation prefills once, then denoises block by block
+    // over the cached K/V (approximate prefix cache, greedy only).
+    let blocks: usize = blocks_flag
+        .max(std::env::var("DIF_BLOCKS").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
+    if blocks > 0 {
+        // safe here: single-threaded, before any thread spawn
+        unsafe { std::env::set_var("DIF_BLOCK", blocks.to_string()) };
+    }
     let text = match prompt {
         Some(p) => p,
         None => {
@@ -176,6 +190,99 @@ fn main() {
         for &(id, l) in top.iter().take(8) {
             println!("  top {id:>6} {l:>8.4} {:?}", tok.decode(&[id as u32]));
         }
+        return;
+    }
+
+    // -- M3 block decode --------------------------------------------------------------
+    // Prefill once (full forward fills the K/V cache), then denoise the mask region in
+    // blocks of `b` rows: each block runs `steps` block-forwards whose attention reads
+    // the WHOLE cached sequence but recomputes only its own rows. Prompt K/V stay
+    // frozen at their prefill state — the documented approximation. Greedy only.
+    if blocks > 0 {
+        assert!(params.temp <= 0.0, "--blocks: greedy only (temp must be <= 0)");
+        let b = eng.block_b;
+        assert!(b > 0, "engine did not record block variants (DIF_BLOCK not applied?)");
+        if b != blocks {
+            eprintln!("note: block size rounded to {b} (multiple of 64)");
+        }
+        let p_len = prompt_ids.len();
+        let fill_min: usize = std::env::var("DIF_FILL").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let t1 = Instant::now();
+        let f0 = Instant::now();
+        eng.forward(&seq).expect("prefill forward");
+        let mut ms = vec![f0.elapsed().as_secs_f64() * 1e3];
+        let mut forwards = 1usize;
+        // shifted source for a block's j==0 candidate: the logits row of position lo-1.
+        // For the first block it only exists in the PREFILL logits (the buffer is
+        // overwritten by every block forward), so grab it now; for later blocks it is
+        // row b-1 of the previous block's last forward (carried at the bottom).
+        let mut prev_src: Vec<f32> = if p_len >= b { eng.logits(p_len - 1) } else { Vec::new() };
+        let mut lo = (p_len / b) * b;
+        while lo < n {
+            let mut bmask: Vec<usize> = (lo..(lo + b).min(n)).filter(|p| *p >= p_len).collect();
+            if !bmask.is_empty() {
+                for step in 0..params.steps {
+                    let count = dif::transfer_count(step, params.steps, bmask.len(), params.eps)
+                        .max(fill_min.min(bmask.len()));
+                    if count == 0 {
+                        continue; // lossless: nothing changes this step
+                    }
+                    let f0 = Instant::now();
+                    eng.forward_block(lo, &seq[lo..lo + b]).expect("block forward");
+                    ms.push(f0.elapsed().as_secs_f64() * 1e3);
+                    forwards += 1;
+                    let am = eng.argmax_block().expect("block argmax");
+                    let mut cands: Vec<(f32, usize, u32)> = Vec::with_capacity(bmask.len());
+                    for (ci, &pos) in bmask.iter().enumerate() {
+                        let j = pos - lo;
+                        if j == 0 {
+                            // source row is outside the block — prefill/prev-block logits
+                            let (conf, t) = prev_src
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, &v)| (v, ix))
+                                .max_by(|a, x| a.0.total_cmp(&x.0))
+                                .expect("prev_src non-empty");
+                            cands.push((conf, ci, t as u32));
+                        } else {
+                            let (conf, t) = am[j - 1];
+                            cands.push((conf, ci, t));
+                        }
+                    }
+                    cands.sort_by(|a, x| x.0.total_cmp(&a.0).then(a.1.cmp(&x.1)));
+                    let mut filled = std::collections::HashSet::new();
+                    for c in cands.into_iter().take(count) {
+                        seq[bmask[c.1]] = c.2;
+                        filled.insert(c.1);
+                    }
+                    bmask = bmask
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(ix, _)| !filled.contains(&ix))
+                        .map(|(_, p)| p)
+                        .collect();
+                }
+                // next block's j==0 source: row b-1 of this block's last-forward logits
+                if lo + b < n {
+                    prev_src = eng.logits(b - 1);
+                }
+            }
+            lo += b;
+        }
+        let secs = t1.elapsed().as_secs_f64();
+        let out: Vec<u32> = seq[p_len..].to_vec();
+        let text = String::from_utf8_lossy(&tok.decode(&out)).to_string();
+        println!("{text}");
+        let mean = ms.iter().sum::<f64>() / ms.len().max(1) as f64;
+        eprintln!(
+            "stats: {} tokens in {:.2}s -> {:.1} tok/s | {} forwards (1 prefill + {} blocks of {b})",
+            out.len(),
+            secs,
+            out.len() as f64 / secs,
+            forwards,
+            (n - (p_len / b) * b + b - 1) / b
+        );
+        eprintln!("per forward: mean {mean:.1} ms (prefill included)");
         return;
     }
 

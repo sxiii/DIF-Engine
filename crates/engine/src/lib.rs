@@ -55,7 +55,7 @@ struct AttnArgs {
     hd: u32,
     scale: f32,
     group: u32,
-    pad1: u32,
+    nq: u32, // queries = rows [0, nq) of q/o; keys = rows [0, n) of k/v (full fwd: nq == n)
     pad2: u32,
 }
 unsafe impl Args for AttnArgs {}
@@ -398,6 +398,25 @@ struct TensorBuf {
     addr: u64,
 }
 
+/// Block-decode scratch (DIF_BLOCK > 0): block-sized mirrors of the full-path scratch.
+/// The residual stream `x` stays full-size — block forwards read/write it at row offset
+/// `lo`, so committed prompt/block rows persist across block steps.
+struct BlockScratch {
+    xn: TensorBuf,
+    q: TensorBuf,
+    k: TensorBuf,
+    v: TensorBuf,
+    att: TensorBuf,
+    o_out: TensorBuf,
+    gate: TensorBuf,
+    up: TensorBuf,
+    act: TensorBuf,
+    d_out: TensorBuf,
+    b1: TensorBuf,
+    b2: TensorBuf,
+    tok: Buffer, // BAR: block tokens in
+}
+
 /// A GEMM weight operand: f16 tiles in VRAM, or raw Q4_K GGUF bytes decoded in-kernel
 /// (`gemm_q4_k`) — ~4x less bandwidth than f16 tiles. The `TensorBuf` holds whichever
 /// buffer was uploaded; for Q4K the addr is the raw base and the u32 is row_bytes.
@@ -449,10 +468,18 @@ pub struct Engine<'g> {
     q: TensorBuf,
     k: TensorBuf,
     v: TensorBuf,
-    /// f16 twins of k/v — attention reads these (halved K/V traffic); f32 originals
-    /// stay for gemm outputs, bias_add accumulation and debug stage dumps.
-    k16: TensorBuf,
-    v16: TensorBuf,
+    /// Persistent per-layer K/V cache (f16): `[n_layers][2 (k|v)][n_pad][kv]`.
+    /// A full forward writes every row (prefill); block decode rewrites only its
+    /// block's rows, so prompt rows stay frozen (approximate prefix cache, M3).
+    kvc: TensorBuf,
+    /// M3 block-decode block size in tokens (0 = disabled; DIF_BLOCK env).
+    pub block_b: usize,
+    /// Block-sized scratch (only when block_b > 0).
+    blk: Option<BlockScratch>,
+    /// Recorded block forwards, one per block start `lo` (multiple of block_b).
+    cmds_blocks: Vec<(u32, Commands<'g>)>,
+    /// Argmax over the block logits rows [0, block_b).
+    argmax_b_cmds: Option<Commands<'g>>,
     att: TensorBuf,
     o_out: TensorBuf,
     gate: TensorBuf,
@@ -493,7 +520,10 @@ impl<'g> Engine<'g> {
     pub fn new(gpu: &'g Gpu, model_path: &str, n: usize) -> Result<Engine<'g>> {
         let m = gguf::Model::open(model_path).map_err(|e| gpu_err(e.to_string()))?;
         let cfg = dream::Config::from_gguf(&m).map_err(|e| gpu_err(e.to_string()))?;
-        assert!(n <= 512, "M2 attention kernel supports up to 512 positions");
+        // attn_bidir is tiled online-softmax now (512-key LDS tiles) — no static
+        // sequence cap; the model supports 32768 positions. Keep a sanity bound so a
+        // fat --max-len can't allocate an absurd recording.
+        assert!(n <= 32768, "attention supports up to 32768 positions (model max)");
         let n_pad = n.next_multiple_of(TILE as usize);
         let h = cfg.hidden as u64;
         let kv = (cfg.n_kv_heads * cfg.head_dim) as u64;
@@ -501,11 +531,31 @@ impl<'g> Engine<'g> {
         let vocab = cfg.vocab as u64;
         assert!(h % 64 == 0 && kv % 64 == 0 && ffn % 256 == 0 && vocab % 64 == 0);
 
+        // M3 block decode (DIF_BLOCK=B): record block forwards so a long prompt can be
+        // prefilled once and denoised in blocks over the cached K/V. Block size rounds
+        // down to a multiple of 64; max-len must itself be a multiple of 64.
+        let mut block_b: usize = std::env::var("DIF_BLOCK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if block_b > 0 {
+            assert!(n % 64 == 0, "block decode requires --max-len to be a multiple of 64");
+            block_b /= 64;
+            block_b *= 64;
+            assert!(block_b >= 64 && block_b <= n, "DIF_BLOCK: need 64..=max-len");
+            assert!(n % block_b == 0, "max-len must be a multiple of the block size ({block_b})");
+        }
+
         // VRAM precheck: f16 tiles for every linear + embedding + output, plus scratch (bytes).
         let layer = 4 * h * h + 4 * kv * h + 6 * ffn * h; // q,o + k,v + gate,up,down, f16
-        let scratch =
-            (n_pad as u64) * (6 * h + 2 * kv + 3 * ffn + 4 * h) * 4 + (n_pad as u64) * kv * 4; // f32 scratch + f16 packs + f16 k/v twins
-        let need = 4 * vocab * h + cfg.n_layers as u64 * layer + scratch + (16 << 20);
+        let scratch = (n_pad as u64) * (6 * h + 2 * kv + 3 * ffn + 4 * h) * 4; // f32 scratch + f16 packs
+        let kvc_bytes = cfg.n_layers as u64 * 2 * (n_pad as u64) * kv * 2; // per-layer f16 K/V cache
+        let blk_bytes = if block_b > 0 {
+            (block_b as u64) * (6 * h + 2 * kv + 3 * ffn + 4 * h) * 4 + (block_b as u64) * (h + ffn) * 8
+        } else {
+            0
+        };
+        let need = 4 * vocab * h + cfg.n_layers as u64 * layer + scratch + kvc_bytes + blk_bytes + (16 << 20);
         let budget = gpu.budget(Heap::Device)?;
         if need + (256 << 20) > budget.free() {
             return Err(gpu::Error::OutOfBudget {
@@ -616,7 +666,7 @@ impl<'g> Engine<'g> {
 
         // per-layer weights + the small f32 vectors in one buffer
         let mut layers = Vec::with_capacity(cfg.n_layers);
-        let use_q4 = q4_mode >= 1 && n_pad <= 128;
+        let use_q4 = q4_mode >= 1 && n_pad <= 128 && block_b == 0;
         let mut small_bytes = Vec::new();
         let mut small_off = Vec::with_capacity(cfg.n_layers);
         let out_norm_off;
@@ -658,20 +708,25 @@ impl<'g> Engine<'g> {
         staging.flush(gpu)?;
 
         // GEMM pipelines for every weight shape, precreated (record_mul is &self).
+        // Block decode (DIF_BLOCK) may tune to a DIFFERENT plan at the block size —
+        // its pipelines and the reduce scratch must cover both token counts.
         let mut gemms: Vec<((u32, u32, u32, u32), Kernel)> = Vec::new();
         let npad = n_pad as u64;
+        let nps: Vec<u64> = if block_b > 0 { vec![npad, block_b as u64] } else { vec![npad] };
         let mut red_bytes = 0u64;
-        for (rows, _k) in [(h, h), (kv, h), (ffn, h), (h, ffn), (vocab, h)] {
-            let p = Engine::gemm_plan(&cfg, rows, _k, npad);
-            let key = (p.tm, p.tn, p.wm, p.ahead);
-            if !gemms.iter().any(|e| e.0 == key) {
-                gemms.push((
-                    key,
-                    gpu.kernel("gemm_f16", kernels::GEMM_F16, 32, &[32 * WAVES, p.tm, p.tn, 0, p.wm, 0, p.ahead])?,
-                ));
-            }
-            if p.segs > 1 {
-                red_bytes = red_bytes.max(p.segs as u64 * rows.next_multiple_of(TILE) * npad * 4);
+        for np_v in nps {
+            for (rows, _k) in [(h, h), (kv, h), (ffn, h), (h, ffn), (vocab, h)] {
+                let p = Engine::gemm_plan(&cfg, rows, _k, np_v);
+                let key = (p.tm, p.tn, p.wm, p.ahead);
+                if !gemms.iter().any(|e| e.0 == key) {
+                    gemms.push((
+                        key,
+                        gpu.kernel("gemm_f16", kernels::GEMM_F16, 32, &[32 * WAVES, p.tm, p.tn, 0, p.wm, 0, p.ahead])?,
+                    ));
+                }
+                if p.segs > 1 {
+                    red_bytes = red_bytes.max(p.segs as u64 * rows.next_multiple_of(TILE) * np_v * 4);
+                }
             }
         }
         let red = {
@@ -703,18 +758,17 @@ impl<'g> Engine<'g> {
             let buf = gpu.buffer(Heap::Device, elems * 4)?;
             Ok(TensorBuf { addr: buf.addr, buf })
         };
-        let dev16 = |elems: u64| -> Result<TensorBuf> {
-            let buf = gpu.buffer(Heap::Device, elems * 2)?;
-            Ok(TensorBuf { addr: buf.addr, buf })
-        };
         let np = n_pad as u64;
         let x = dev(np * h)?;
         let xn = dev(np * h)?;
         let q = dev(np * h)?;
         let k = dev(np * kv)?;
         let v = dev(np * kv)?;
-        let k16 = dev16(np * kv)?;
-        let v16 = dev16(np * kv)?;
+        // persistent per-layer f16 K/V cache: [n_layers][2 (k|v)][n_pad][kv]
+        let kvc = {
+            let buf = gpu.buffer(Heap::Device, cfg.n_layers as u64 * 2 * np * kv * 2)?;
+            TensorBuf { addr: buf.addr, buf }
+        };
         let att = dev(np * h)?;
         let o_out = dev(np * h)?;
         let gate = dev(np * ffn)?;
@@ -794,8 +848,11 @@ impl<'g> Engine<'g> {
             q,
             k,
             v,
-            k16,
-            v16,
+            kvc,
+            block_b,
+            blk: None,
+            cmds_blocks: Vec::new(),
+            argmax_b_cmds: None,
             att,
             o_out,
             gate,
@@ -828,6 +885,42 @@ impl<'g> Engine<'g> {
             eng.emit(&mut r, None, Some(bk))?;
             eng.cmds_mask.push((bk as u32, r.finish()?));
             bk += 64;
+        }
+        // M3 block decode: block-sized scratch + one recorded forward per block start.
+        // The caller runs the full forward once (prefill — fills the K/V cache), then
+        // denoises each block with forward_block(lo, tokens).
+        if block_b > 0 {
+            let b = block_b as u64;
+            eng.blk = Some(BlockScratch {
+                xn: dev(b * h)?,
+                q: dev(b * h)?,
+                k: dev(b * kv)?,
+                v: dev(b * kv)?,
+                att: dev(b * h)?,
+                o_out: dev(b * h)?,
+                gate: dev(b * ffn)?,
+                up: dev(b * ffn)?,
+                act: dev(b * ffn)?,
+                d_out: dev(b * h)?,
+                b1: dev(b * h * 2)?,
+                b2: dev(b * ffn * 2)?,
+                tok: gpu.buffer(Heap::Bar, b * 4)?,
+            });
+            let mut lo = 0usize;
+            while lo < n {
+                let mut r = gpu.record(false)?;
+                eng.emit_block(&mut r, lo as u64, b)?;
+                eng.cmds_blocks.push((lo as u32, r.finish()?));
+                lo += block_b;
+            }
+            let mut r = gpu.record(false)?;
+            r.dispatch(
+                &eng.k_argmax,
+                [block_b as u32, 1, 1],
+                &ArgmaxArgs { src: eng.logits.addr, out: eng.argmax_out.addr, n: block_b as u32, vocab: vocab as u32, pad1: 0, pad2: 0 },
+            );
+            r.barrier();
+            eng.argmax_b_cmds = Some(r.finish()?);
         }
         Ok(eng)
     }
@@ -872,13 +965,20 @@ impl<'g> Engine<'g> {
     /// Record `C[n_pad][m] = A_tiles · pack(x)` per the shape's tuned plan. `segs > 1` splits K
     /// across grid-z into partials in `red`, summed into C by `reduce_seg`.
     fn record_mul(&self, r: &mut Recorder<'_>, w: &Weight, rows: u64, k: u64, b: u64, x: u64, x_stride: u64, c: u64, c_stride: u64, n: usize) {
-        let np = self.n_pad as u64;
+        self.record_mul_at(r, w, rows, k, b, x, x_stride, c, c_stride, n as u64, self.n_pad as u64);
+    }
+
+    /// Like [`record_mul`], but for an arbitrary token-row count `np_eff` (pack grid, GEMM
+    /// `n`, tuned plan) with `n_real` valid rows packed (rest zero-filled) — block decode
+    /// calls this with np_eff = n_real = block size, writing C at any device offset.
+    fn record_mul_at(&self, r: &mut Recorder<'_>, w: &Weight, rows: u64, k: u64, b: u64, x: u64, x_stride: u64, c: u64, c_stride: u64, n_real: u64, np_eff: u64) {
+        let np = np_eff;
         let kg = k / 16;
         // pack activations
         r.dispatch(
             &self.k_pack,
             [(np * kg).div_ceil(256) as u32, 1, 1],
-            &PackArgs { x, dst: b, stride: x_stride as u32, n: n as u32, n_pad: np as u32, kg: kg as u32, lo: 0, idx: 0, pad1: 0 },
+            &PackArgs { x, dst: b, stride: x_stride as u32, n: n_real as u32, n_pad: np as u32, kg: kg as u32, lo: 0, idx: 0, pad1: 0 },
         );
         r.barrier();
         if let Weight::Q4K(tb, row_bytes) = w {
@@ -906,7 +1006,7 @@ impl<'g> Engine<'g> {
                 r.barrier();
                 return;
             }
-            let tn = if self.n_pad <= 128 { 1 } else { 2 };
+            let tn = if np_eff <= 128 { 1 } else { 2 };
             let kern = self
                 .q4_gemms
                 .iter()
@@ -940,7 +1040,7 @@ impl<'g> Engine<'g> {
             Weight::Q4K(..) => unreachable!(),
         };
         let m = rows.next_multiple_of(TILE);
-        let p = Engine::gemm_plan(&self.cfg, rows, k, self.n_pad as u64);
+        let p = Engine::gemm_plan(&self.cfg, rows, k, np_eff);
         let kern = self
             .gemm_kernel(p.tm, p.tn, p.wm, p.ahead)
             .expect("gemm pipeline precreated");
@@ -974,6 +1074,18 @@ impl<'g> Engine<'g> {
     fn dsp<A: Args>(&self, r: &mut Recorder<'_>, k: &Kernel, groups: [u32; 3], args: &A) {
         r.dispatch(k, groups, args);
         r.barrier();
+    }
+
+    /// Device address of layer `li`'s K rows in the persistent f16 cache (`[n_pad][kv]`).
+    fn ck(&self, li: usize) -> u64 {
+        let kv = (self.cfg.n_kv_heads * self.cfg.head_dim) as u64;
+        self.kvc.addr + (li as u64) * 2 * self.n_pad as u64 * kv * 2
+    }
+
+    /// Device address of layer `li`'s V rows in the persistent f16 cache.
+    fn cv(&self, li: usize) -> u64 {
+        let kv = (self.cfg.n_kv_heads * self.cfg.head_dim) as u64;
+        self.ck(li) + self.n_pad as u64 * kv * 2
     }
 
     const XNAMES: [&'static str; 28] = [
@@ -1074,12 +1186,13 @@ impl<'g> Engine<'g> {
             }
             self.dsp(r, &self.k_bias, [(np * h).div_ceil(256) as u32, 1, 1], &BiasArgs { c: self.q.addr, b: qb, d16: 0, total: (np * h) as u32, rows: h as u32, f16out: 0, pad1: 0, pad2: 0 });
             self.dsp(r, &self.k_bias, [(np * kv).div_ceil(256) as u32, 1, 1], &BiasArgs { c: self.k.addr, b: kb, d16: 0, total: (np * kv) as u32, rows: kv as u32, f16out: 0, pad1: 0, pad2: 0 });
-            // v bias also emits the f16 twin attention reads
-            self.dsp(r, &self.k_bias, [(np * kv).div_ceil(256) as u32, 1, 1], &BiasArgs { c: self.v.addr, b: vb, d16: self.v16.addr, total: (np * kv) as u32, rows: kv as u32, f16out: 1, pad1: 0, pad2: 0 });
+            // v bias also emits the f16 twin attention reads — straight into the
+            // persistent per-layer K/V cache (block decode keeps these rows frozen)
+            self.dsp(r, &self.k_bias, [(np * kv).div_ceil(256) as u32, 1, 1], &BiasArgs { c: self.v.addr, b: vb, d16: self.cv(li), total: (np * kv) as u32, rows: kv as u32, f16out: 1, pad1: 0, pad2: 0 });
             self.dsp(r, 
                 &self.k_rope,
                 [(n as u64 * (nh as u64 + nkv as u64) * (hd / 2) as u64).div_ceil(256) as u32, 1, 1],
-                &RopeArgs { q: self.q.addr, k: self.k.addr, k16: self.k16.addr, cos: self.cos_sin.addr, sin: self.cos_sin.addr + np * (hd / 2) as u64 * 4, n, nh, nkv, hd },
+                &RopeArgs { q: self.q.addr, k: self.k.addr, k16: self.ck(li), cos: self.cos_sin.addr, sin: self.cos_sin.addr + np * (hd / 2) as u64 * 4, n, nh, nkv, hd },
             );
             if let Some(d) = dbg.as_mut() {
                 if li == 0 {
@@ -1090,7 +1203,7 @@ impl<'g> Engine<'g> {
             }
             // attn_bidir processes 8 query positions per workgroup
             // attention reads the f16 K/V twins (written by rope / v bias_add)
-            self.dsp(r, &self.k_attn, [(n + 7) / 8, nh, 1], &AttnArgs { q: self.q.addr, k: self.k16.addr, v: self.v16.addr, o: self.att.addr, n, nh, nkv, hd, scale, group: nh / nkv, pad1: 0, pad2: 0 });
+            self.dsp(r, &self.k_attn, [(n + 7) / 8, nh, 1], &AttnArgs { q: self.q.addr, k: self.ck(li), v: self.cv(li), o: self.att.addr, n, nh, nkv, hd, scale, group: nh / nkv, nq: n, pad2: 0 });
             if let Some(d) = dbg.as_mut() {
                 if li == 0 {
                     d.copy(r, &self.att.buf, 0, nr * h, "l0.att");
@@ -1226,6 +1339,86 @@ impl<'g> Engine<'g> {
         r.barrier();
     }
 
+    /// M3 block decode: record the forward for block rows [lo, lo+b) only.
+    /// Reads/writes the residual stream `x` at row offset `lo` (full-size buffer, rows
+    /// outside the block untouched); attention queries are the block rows, keys are the
+    /// WHOLE cached sequence [0, n) — prompt K/V frozen from the prefill forward, the
+    /// block's own K/V rewritten into the cache at offset `lo` every step. This is the
+    /// documented approximation: prompt hidden states were computed once with the mask
+    /// region present and never refreshed.
+    fn emit_block(&self, r: &mut Recorder<'_>, lo: u64, b: u64) -> Result<()> {
+        let cfg = &self.cfg;
+        let h = cfg.hidden as u64;
+        let kv = (cfg.n_kv_heads * cfg.head_dim) as u64;
+        let ffn = cfg.ffn as u64;
+        let vocab = cfg.vocab as u64;
+        let half = (cfg.head_dim / 2) as u64;
+        let np = self.n_pad as u64;
+        let nb = self.n as u64; // key rows in the cache (padded tail never read)
+        let nh = cfg.n_heads as u32;
+        let nkv = cfg.n_kv_heads as u32;
+        let hd = cfg.head_dim as u32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let bs = self.blk.as_ref().expect("block scratch allocated");
+        let xb = self.x.addr + lo * h * 4; // residual stream at the block offset
+        // embed: tok_b -> x rows [lo, lo+b)
+        self.dsp(r,
+            &self.k_embed,
+            [(b * h).div_ceil(256) as u32, 1, 1],
+            &EmbedArgs { tok: bs.tok.addr, emb: self.emb.addr, x: xb, n: b as u32, h: h as u32, pad1: 0, pad2: 0 },
+        );
+        for li in 0..cfg.n_layers {
+            let l = &self.layers[li];
+            let off = self.small_off[li];
+            let s = self.small.addr;
+            let (ck, cv) = (self.ck(li), self.cv(li));
+            // attention norm + q/k/v projections (block rows only)
+            self.dsp(r,
+                &self.k_rms,
+                [b as u32, 1, 1],
+                &RmsArgs { x: xb, w: s + off[0] * 4, y: bs.xn.addr, n: b as u32, h: h as u32, eps: cfg.rms_eps, pad: 0 },
+            );
+            self.record_mul_at(r, &l.q, h, h, bs.b1.addr, bs.xn.addr, h, bs.q.addr, h, b, b);
+            self.record_mul_at(r, &l.k, kv, h, bs.b1.addr, bs.xn.addr, h, bs.k.addr, kv, b, b);
+            self.record_mul_at(r, &l.v, kv, h, bs.b1.addr, bs.xn.addr, h, bs.v.addr, kv, b, b);
+            // biases; v's f16 twin lands in the cache at the block's rows
+            self.dsp(r, &self.k_bias, [(b * h).div_ceil(256) as u32, 1, 1], &BiasArgs { c: bs.q.addr, b: s + off[2] * 4, d16: 0, total: (b * h) as u32, rows: h as u32, f16out: 0, pad1: 0, pad2: 0 });
+            self.dsp(r, &self.k_bias, [(b * kv).div_ceil(256) as u32, 1, 1], &BiasArgs { c: bs.k.addr, b: s + off[3] * 4, d16: 0, total: (b * kv) as u32, rows: kv as u32, f16out: 0, pad1: 0, pad2: 0 });
+            self.dsp(r, &self.k_bias, [(b * kv).div_ceil(256) as u32, 1, 1], &BiasArgs { c: bs.v.addr, b: s + off[4] * 4, d16: cv + lo * kv * 2, total: (b * kv) as u32, rows: kv as u32, f16out: 1, pad1: 0, pad2: 0 });
+            // rope at ABSOLUTE positions lo..lo+b (cos/sin tables offset by lo rows);
+            // the f16 K twin is written into the cache at the block's rows
+            self.dsp(r,
+                &self.k_rope,
+                [(b * (nh as u64 + nkv as u64) * (hd / 2) as u64).div_ceil(256) as u32, 1, 1],
+                &RopeArgs { q: bs.q.addr, k: bs.k.addr, k16: ck + lo * kv * 2, cos: self.cos_sin.addr + lo * half * 4, sin: self.cos_sin.addr + np * half * 4 + lo * half * 4, n: b as u32, nh, nkv, hd },
+            );
+            // attention: queries = block rows [0, b), keys = whole cache [0, nb)
+            self.dsp(r, &self.k_attn, [((b + 7) / 8) as u32, nh, 1], &AttnArgs { q: bs.q.addr, k: ck, v: cv, o: bs.att.addr, n: nb as u32, nh, nkv, hd, scale, group: nh / nkv, nq: b as u32, pad2: 0 });
+            // o proj + residual into x at the block offset
+            self.record_mul_at(r, &l.o, h, h, bs.b1.addr, bs.att.addr, h, bs.o_out.addr, h, b, b);
+            self.dsp(r, &self.k_axpy, [(b * h).div_ceil(256) as u32, 1, 1], &AxpyArgs { c: xb, d: bs.o_out.addr, total: (b * h) as u32, pad1: 0, pad2: 0, pad3: 0 });
+            // ffn (block rows only)
+            self.dsp(r,
+                &self.k_rms,
+                [b as u32, 1, 1],
+                &RmsArgs { x: xb, w: s + off[1] * 4, y: bs.xn.addr, n: b as u32, h: h as u32, eps: cfg.rms_eps, pad: 0 },
+            );
+            self.record_mul_at(r, &l.gate, ffn, h, bs.b2.addr, bs.xn.addr, h, bs.gate.addr, ffn, b, b);
+            self.record_mul_at(r, &l.up, ffn, h, bs.b2.addr, bs.xn.addr, h, bs.up.addr, ffn, b, b);
+            self.dsp(r, &self.k_swiglu, [(b * ffn / 256) as u32, 1, 1], &SwigluArgs { g: bs.gate.addr, u: bs.up.addr, h: bs.act.addr, n: (b * ffn) as u32, pad: 0 });
+            self.record_mul_at(r, &l.down, h, ffn, bs.b2.addr, bs.act.addr, ffn, bs.d_out.addr, h, b, b);
+            self.dsp(r, &self.k_axpy, [(b * h).div_ceil(256) as u32, 1, 1], &AxpyArgs { c: xb, d: bs.d_out.addr, total: (b * h) as u32, pad1: 0, pad2: 0, pad3: 0 });
+        }
+        // final norm + logits over the block rows — into the shared logits buffer, rows [0, b)
+        self.dsp(r,
+            &self.k_rms,
+            [b as u32, 1, 1],
+            &RmsArgs { x: xb, w: self.small.addr + self.out_norm_off * 4, y: bs.xn.addr, n: b as u32, h: h as u32, eps: cfg.rms_eps, pad: 0 },
+        );
+        self.record_mul_at(r, &self.out_w, vocab, h, bs.b1.addr, bs.xn.addr, h, self.logits.addr, vocab, b, b);
+        Ok(())
+    }
+
     /// Record the replayable forward (no instrumentation).
     fn record(&mut self) -> Result<()> {
         let mut r = self.gpu.record(false)?;
@@ -1350,6 +1543,50 @@ impl<'g> Engine<'g> {
         };
         self.gpu.run(cmds)?;
         Ok(())
+    }
+
+    /// M3 block decode: run the recorded forward for block rows [lo, lo+block_b).
+    /// `tokens` = the current seq slice seq[lo..lo+block_b]. Requires the prefill
+    /// (`forward`) to have run first so the K/V cache holds the prompt rows.
+    pub fn forward_block(&self, lo: usize, tokens: &[u32]) -> Result<()> {
+        let b = self.block_b;
+        assert!(b > 0, "engine built without DIF_BLOCK");
+        assert!(lo % b == 0 && lo + b <= self.n, "forward_block: lo out of range");
+        assert_eq!(tokens.len(), b);
+        let bs = self.blk.as_ref().expect("block scratch");
+        let ptr = bs.tok.mapped().expect("tok_b mapped");
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(ptr as *mut u32, b);
+            dst.copy_from_slice(tokens);
+        }
+        let cmds = &self
+            .cmds_blocks
+            .iter()
+            .find(|(l, _)| *l as usize == lo)
+            .expect("block variant recorded")
+            .1;
+        self.gpu.run(cmds)?;
+        Ok(())
+    }
+
+    /// Per-row argmax of the block logits from the last `forward_block`: rows [0, block_b)
+    /// correspond to positions lo+j (j = 0..block_b).
+    pub fn argmax_block(&self) -> Result<Vec<(f32, u32)>> {
+        let b = self.block_b;
+        assert!(b > 0, "engine built without DIF_BLOCK");
+        self.gpu
+            .run(self.argmax_b_cmds.as_ref().expect("block argmax recorded"))?;
+        let ptr = self.argmax_out.mapped().expect("argmax_out mapped");
+        unsafe {
+            let vals = ptr as *const f32;
+            Ok((0..b)
+                .map(|r| {
+                    let v = *vals.add(r * 2);
+                    let i = f32::to_bits(*vals.add(r * 2 + 1));
+                    (v, i)
+                })
+                .collect())
+        }
     }
 
     /// Run the forward split into phases (embed / each layer / final+logits) as separate

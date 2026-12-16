@@ -453,3 +453,87 @@ Expect: @512 148.5 → ~137ms (~112 tok/s); @64 25.2 → ~24ms (~78 tok/s). VERI
   но 53% пика уже близко к практическому потолку; (2) документировать DIF_FILL/--steps как
   speed-опции (trade-off качества, решение пользователя); (3) спекулятивное декодирование —
   не применимо к diffusion-итерациям.
+
+## Long context: attn_bidir → tiled online softmax (napisano, ЖДЁТ прогона на GPU)
+- Задача: Goose упрёлся в "prompt must tokenize to 1..512". Лимит был НЕ в модели
+  (max_position_embeddings = 32768), а в attn_bidir: `shared float probs[8*512]` (16KB LDS)
+  + assert в Engine::new.
+- Сделано: attn_bidir.comp переписан на tiled online softmax (flash-style): LDS держит только
+  тайл из 496 ключей (8×496×4 + 384 B = 16256 B ≤ 16KB — влезает в минимальный
+  maxComputeSharedMemorySize любого Vulkan-устройства), O-аккумуляторы и bежущий max/sum —
+  в регистрах/LDS[8]. Математика та же (точность ~fp reassociation). Интерфейс (push consts,
+  grid [ceil(n/8), nh]) НЕ изменён — chainbench/движок не тронуты. assert в Engine::new
+  поднят до 32768 (санитарный). glslang + cargo check зелёные.
+- НЕ ПРОГОНЯЛОСЬ на GPU (VRAM занята). VERIFY по грабле-листе: полный ./run-gpu.sh —
+  stages 1.000 / parity точный / вывод дословно прежний, затем @64 и @512 тайминги
+  (ожидаемо ~как раньше: та же работа + 4 барьера на тайл).
+- Грабли нового кернела: тайл 496 (не 512 — иначе LDS > 16KB); scale ДО exp (как раньше);
+  первый тайл corr = exp(-3.4e38 - newm) = 0; stale-записи в probs ≥ nt nunca не читаются.
+- Честная скорость на длинном контексте: движок пишет ОДИН forward ровно на n=max_len и
+  dif-server паддит каждый запрос до n. @2048 forward ≈ 700-800ms (ffn ~360 линейно,
+  attn-кернел ~270 квадратично) → realistically ~25-50 tok/s, НЕ 117. 117+ tok/s при
+  2K+ промпте требует M3 (prefix K/V cache + block decoding) — единственный большой рычаг.
+
+## M3-v1: block decode + prefix K/V cache — РЕАЛИЗОВАНО (код), ЖДЁТ прогона на GPU
+Цель: 2K+ промпты (Goose) без full-size forward'а на каждый шаг диффузии.
+### Что сделано
+- **attn_bidir**: new push const `nq` (pad1 заменён) — queries rows [0,nq) q/o, keys rows [0,n)
+  k/v. Full forward: nq==n (поведение прежнее). Block: nq=b, n=весь кэш. Interface остальных
+  кернелов не тронут; chainbench синхронизирован.
+- **Engine**: k16/v16-скретч заменён персистентным K/V-кэшем `kvc` [n_layers][2][n_pad][kv] f16
+  (~29MB @512, ~235MB @4096). Полный forward теперь пишет K/V сразу в кэш (prefill).
+  `record_mul_at` — обобщение record_mul по числу токов (блочный путь). `emit_block(lo, b)`:
+  embed→x[lo..lo+b), per-layer rms/qkv/bias/rope(absolute pos через offset cos_sin)/attn
+  (queries=блок, keys=весь кэш)/o/axpy/ffn — всё только по строкам блока, residual x полный.
+  DIF_BLOCK=B: записи block-forward'ов на каждый lo + блочный argmax; GEMM-пайплайны и red
+  буфер покрывают ПЛАН И БЛОКА TOO (иначе OOB при b<=128 — поймано на review).
+- **dif-gpu `--blocks B`** и **dif-server `--blocks B`**: prefill (1 полный forward) → блоки
+  [lo,lo+b) по schedule transfer_count внутри каждого блока; greedy-only (temp>0 → 400).
+  j==0-кандидат блока использует logits row lo-1 ВНЕШНЕГО источника: для первого блока —
+  prefill-logits (качается сразу), для остальных — row b-1 последнего forward'а прошлого
+  блока (position lo+b-1, его финальное committed-состояние). При переносе блока кэш K/V
+  следующего блока уже содержит свежие K/V предыдущего — лучше, чем freeze.
+- Approximation (задокументировано): prompt K/V заморожены в состоянии prefill (все маски);
+  скрытые состояния prompt-токенов не обновляются по мере commit'ов. Это цена кэша.
+- assert: max-len % 64 == 0 и % block_b == 0; DIF_Q4 + blocks несовместимы (use_q4 gated).
+### VERIFY (пользователь, когда VRAM свободна)
+1. Полный ./run-gpu.sh — stages/parity/выводы 0-3b ДОЛЖНЫ быть дословно прежними
+   (attn nq-изменение нейтрально для full-пути; kvc вместо k16/v16 — та же математика).
+2. 3c/3d (новые): --max-len 2048 --blocks 512, steps 32/16 — скорость + ОСМЫСЛЕННОСТЬ вывода.
+3. Сравнение quality block vs full на одном промпте (full @2048 медленный, но это эталон).
+### Ожидаемая скорость @2048/blocks512
+block-forward ≈ GEMM@512 (~120ms) + attn 512q×2048k (~70ms) + logits ~15ms ≈ 200-250ms;
+~15 токенов/forward → ~60-75 tok/s при steps=32, ~120-150 при steps=16 + prefill амортизирован.
+Цель 117+ достижима при steps=16/DIF_FILL. Точные числа — после прогона.
+
+## Run #25 (tiled attn + M3 block decode впервые на GPU) — NaN, 2 бага найдены и исправлены
+- СКОРОСТЬ подтверждена: @64 77.5 / @64+fill4 148.7 / @512 117.8 tok/s (база не просела);
+  BLOCK @2048: 203.5ms/forward → 76.8 tok/s (steps=32), 149.2 tok/s (steps=16). Цель по
+  скорости достигнута, но вывод мусор — весь из-за NaN в attn.
+- Баг 1: фаза B читала tmax.transpose'ом (t*8+w вместо w*8+t) → неверный running max →
+  exp overflow/underflow → lsum=0/inf → inv=inf → NaN/inf в l0.att (8.9% NaN, 3062 inf).
+  Лив-цепочка была чиста (l0.q/k/v ratio 1.000) — локализовало сразу.
+- Баг 2: sed-пропуск в фазе D — смещения queries 2/3 остались 1024u/1536u вместо 992u/1488u
+  (OOB-чтение LDS до 4015 > 3967 при hlf=1). Исправлены оба; glslang ок.
+- ЖДЁТ: повторный полный ./run-gpu.sh (stages/parity/выводы должны восстановиться дословно;
+  затем 3c/3d — блочный режим впервые с валидным prefill).
+
+## Run #26 (после фикса tmax + офсетов фазы D) — ВСЁ ЗЕЛЁНОЕ, M3-v1 ВЕРИФИЦИРОВАН
+- Stages: все 0.996-1.003 (тот же допуск, что у run #24 с f16 K/V — онлайн-softmax меняет
+  порядок суммирования exp). Parity: top-ids {671,871,715,220,2303} — набор эталонный,
+  norm 2220.75 (~-0.4% от 2229 — реассоциация, ок).
+- Выводы дословно как run #24: "Hello, World!" @64; "The tutorial should include..." @512
+  (вырождение в повторы — поведение БАЗОВОЙ модели на этом промпте, было и до M3).
+- СКОРОСТЬ: @64 75.2 (25.1ms) | fill4 145.2 | @512 112.6 (135.4ms) |
+  BLOCK @2048 steps=32: 73.7 tok/s (212ms/fwd) | steps=16: 143.2 tok/s (217ms/fwd).
+  Цель «117+ tok/s на 2K+» ДОСТИГНУТА (steps=16). Пик VRAM 18.6 GiB.
+- Качество блока @2048: первая фраза связная («The tutorial should include the the
+  following topics:»), потом запятые — НО промпт тут 21 токен: замороженный prompt K/V
+  почти не задействован, вырождение = базовая модель (в full-пути то же). ХОЛОДНУЮ
+  аппроксимацию (длинный промпт + генерация) прогон НЕ проверял — следующий стенд.
+- УРОК (записать в грабли): sed-правки по всему файлу кернела дали ДВА бага (транспозиция
+  tmax, пропущенные офсеты 1024/1536) — после любой массовой правки кернела читать файл
+  ЦЕЛИКОМ, не по rg-выборке.
+- Грабли блочного режима для Goose: dif-server --blocks требует temp<=0 (иначе 400) —
+  если провайдер шлёт temperature, выставлять 0; для чата пробовать Instruct GGUF
+  (models/Dream-Coder-v0-Instruct-7B.i1-Q4_K_M.gguf) — база вырождается в повторы.

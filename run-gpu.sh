@@ -77,6 +77,19 @@ DIF_FILL=4 ./target/release/dif-gpu --model "$MODEL" \
     --steps 32 --eps 0.001 --temp 0 --max-len 512
 
 echo
+echo "=== 3c. M3 block decode: max-len 2048, блоки 512 (prefill + блочный decode по KV-кэшу) ==="
+echo "Внимание: quality-approximate (prompt K/V заморожены на prefill); сравни вывод с 3/3b осмысленно"
+./target/release/dif-gpu --model "$MODEL" \
+    -p 'Write a detailed tutorial on how to implement a red-black tree in Rust, with full code and explanations.' \
+    --steps 32 --eps 0.001 --temp 0 --max-len 2048 --blocks 512
+
+echo
+echo "=== 3d. То же, --steps 16 (скорость vs качество) ==="
+./target/release/dif-gpu --model "$MODEL" \
+    -p 'Write a detailed tutorial on how to implement a red-black tree in Rust, with full code and explanations.' \
+    --steps 16 --eps 0.001 --temp 0 --max-len 2048 --blocks 512
+
+echo
 echo "=== VRAM after ==="
 cat /sys/class/drm/card1/device/mem_info_vram_used 2>/dev/null || true
 

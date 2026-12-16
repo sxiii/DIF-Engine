@@ -121,7 +121,7 @@ struct AttnArgs {
     hd: u32,
     scale: f32,
     group: u32,
-    pad1: u32,
+    nq: u32, // queries = rows [0, nq) of q/o; keys = rows [0, n) of k/v
     pad2: u32,
 }
 unsafe impl Args for AttnArgs {}
@@ -415,7 +415,7 @@ fn g(gpu: &Gpu) {
         n_dispatch += 1;
         r.dispatch(&k_attn, [((NP + 7) / 8) as u32, NH, 1], &AttnArgs {
             q: b.q.addr, k: b.k16.addr, v: b.v16.addr, o: b.att.addr, n: NP as u32, nh: NH, nkv: NKV, hd: HD,
-            scale: 1.0 / (HD as f32).sqrt(), group: NH / NKV, pad1: 0, pad2: 0,
+            scale: 1.0 / (HD as f32).sqrt(), group: NH / NKV, nq: NP as u32, pad2: 0,
         });
         r.barrier();
         n_dispatch += 1;

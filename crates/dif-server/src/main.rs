@@ -36,6 +36,9 @@ struct Opts {
     host: String,
     port: u16,
     max_len: usize,
+    /// M3 block-decode block size (0 = off). Engine records block forwards; generation
+    /// prefills once and denoises block-by-block over the cached K/V (greedy only).
+    blocks: usize,
     steps: usize,
     eps: f32,
     temp: f32,
@@ -53,6 +56,7 @@ fn parse_args() -> Opts {
         host: "127.0.0.1".into(),
         port: 8420,
         max_len: 512,
+        blocks: 0,
         steps: 32,
         eps: 0.001,
         temp: 0.0,
@@ -78,6 +82,7 @@ fn parse_args() -> Opts {
             "--host" => o.host = next(&mut i),
             "--port" => { let v: u16 = next(&mut i).parse().expect("--port: number"); o.port = v; }
             "--max-len" => { let v: usize = next(&mut i).parse().expect("--max-len: number"); o.max_len = v; }
+            "--blocks" => { let v: usize = next(&mut i).parse().expect("--blocks: number"); o.blocks = v; }
             "--steps" => { let v: usize = next(&mut i).parse().expect("--steps: number"); o.steps = v; }
             "--eps" => { let v: f32 = next(&mut i).parse().expect("--eps: number"); o.eps = v; }
             "--temp" => { let v: f32 = next(&mut i).parse().expect("--temp: number"); o.temp = v; }
@@ -152,6 +157,10 @@ fn main() {
     let gpu = gpu::Gpu::new().expect("gpu");
     eprintln!("gpu: {}", gpu.name);
     let t0 = std::time::Instant::now();
+    if o.blocks > 0 {
+        // engine reads DIF_BLOCK to record block-forward variants
+        unsafe { std::env::set_var("DIF_BLOCK", o.blocks.to_string()) };
+    }
     let eng = engine::Engine::new(&gpu, &tok_path, o.max_len).expect("engine");
     eprintln!(
         "engine ready in {:.1}s (n={}, padded {}) — serving on http://{}:{}",
@@ -301,6 +310,90 @@ fn run_generation(
                 let _ = out.send(Out::Delta(txt));
             }
         }
+    }
+
+    // M3 block decode (--blocks): prefill once — that fills the K/V cache — then
+    // denoise the budget region block-by-block over the cached K/V. Rows outside the
+    // current block keep their prefill/previous-block K/V (approximate prefix cache).
+    // Greedy only; streaming granularity is per-block-prefix like the full path.
+    if eng.block_b > 0 {
+        if temp > 0.0 {
+            let _ = out.send(Out::Err(400, "block mode (--blocks) is greedy-only (temp=0)".into()));
+            return;
+        }
+        let b = eng.block_b;
+        if let Err(e) = eng.forward(&seq) {
+            let _ = out.send(Out::Err(500, format!("prefill failed: {e:?}")));
+            return;
+        }
+        // j==0 source row (position lo-1) for a block: for the first block it exists
+        // only in the PREFILL logits; for later blocks it is carried from the previous
+        // block's last forward (row b-1 of the block-local logits).
+        let mut prev_src: Vec<f32> = if pl >= b { eng.logits(pl - 1) } else { Vec::new() };
+        let mut lo = (pl / b) * b;
+        while lo < n && remaining > 0 {
+            let mut bmask: Vec<usize> =
+                mask_pos.iter().copied().filter(|p| (lo..lo + b).contains(p)).collect();
+            if !bmask.is_empty() {
+                for step in 0..o.steps {
+                    if bmask.is_empty() {
+                        break;
+                    }
+                    let count = dif::transfer_count(step, o.steps, bmask.len(), o.eps)
+                        .max(o.fill_min.min(bmask.len()));
+                    if count == 0 {
+                        continue;
+                    }
+                    if let Err(e) = eng.forward_block(lo, &seq[lo..lo + b]) {
+                        let _ = out.send(Out::Err(500, format!("block forward failed: {e:?}")));
+                        return;
+                    }
+                    let am = match eng.argmax_block() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = out.send(Out::Err(500, format!("argmax failed: {e:?}")));
+                            return;
+                        }
+                    };
+                    let mut cands: Vec<(f32, usize, u32)> = Vec::with_capacity(bmask.len());
+                    for (ci, &pos) in bmask.iter().enumerate() {
+                        let j = pos - lo;
+                        if j == 0 {
+                            // source row is outside the block — prefill/prev-block logits
+                            let (conf, t) = prev_src
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, &v)| (v, ix))
+                                .max_by(|a, x| a.0.total_cmp(&x.0))
+                                .expect("prev_src non-empty");
+                            cands.push((conf, ci, t as u32));
+                        } else {
+                            let (conf, t) = am[j - 1];
+                            cands.push((conf, ci, t));
+                        }
+                    }
+                    cands.sort_by(|a, x| x.0.total_cmp(&a.0).then(a.1.cmp(&x.1)));
+                    let mut filled_pos = std::collections::HashSet::new();
+                    for c in cands.into_iter().take(count) {
+                        let pos = bmask[c.1];
+                        seq[pos] = c.2;
+                        filled_pos.insert(pos);
+                    }
+                    mask_pos = mask_pos.into_iter().filter(|p| !filled_pos.contains(p)).collect();
+                    remaining -= count;
+                    delta(&seq, tok, pl, mask, stream, &mut emitted, &out);
+                }
+                // next block's j==0 source: row b-1 of this block's last-forward logits
+                if lo + b < n {
+                    prev_src = eng.logits(b - 1);
+                }
+            }
+            lo += b;
+        }
+        delta(&seq, tok, pl, mask, stream, &mut emitted, &out);
+        let full = tok.decode(&seq[pl..pl + emitted]);
+        let _ = out.send(Out::Done(String::from_utf8_lossy(&full).to_string(), pl, emitted));
+        return;
     }
 
     for step in 0..o.steps {
@@ -720,7 +813,7 @@ fn selftest() {
     assert_eq!(msgs.len(), 4);
     // full request parsing path
     let o = Opts { model: "x".into(), host: "127.0.0.1".into(), port: 1, max_len: 512,
-                   steps: 32, eps: 0.001, temp: 0.0, top_k: 0, top_p: 1.0, seed: 42,
+                   blocks: 0, steps: 32, eps: 0.001, temp: 0.0, top_k: 0, top_p: 1.0, seed: 42,
                    fill_min: 0, no_stream: false };
     let (msgs, stream, max_tokens, temp) = parse_chat(body, &o).expect("parse_chat");
     assert!(stream);
